@@ -223,7 +223,7 @@ def dump(vertex: Vertex, lot_id: str, lots_table: list[FunPayAPI.types.LotShortc
                 not foreign_lot.auto_delivery if only_autodelivery else False,
                 not foreign_lot.seller.seller_online if only_online else False,
                 not re_filter_func(foreign_lot.title),
-                not bool(BeautifulSoup(foreign_lot.html, "lxml").find("a", filters)),
+                not bool(BeautifulSoup(foreign_lot.html, "html.parser").find("a", filters)),
             ]):
                 continue
             

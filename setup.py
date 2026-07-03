@@ -1,25 +1,22 @@
-from pip._internal.cli.main import main
+"""
+Установщик зависимостей FunPay Vertex.
+
+Ставит пакеты из requirements.txt в текущий Python.
+Запуск:  python setup.py
+(рекомендуется предварительно создать и активировать venv на Python 3.11)
+"""
+import os
+import subprocess
+import sys
 
 
-common_packages = [
-    "psutil>=5.9.4",
-    "beautifulsoup4>=4.11.1",
-    "colorama>=0.4.6",
-    "requests==2.28.1",
-    "pytelegrambotapi==4.8.0",
-    "pillow>=9.3.0",
-    "aiohttp==3.8.3",
-    "requests_toolbelt==0.10.1",
-    "gspread==6.2.0",
-    "google-auth==2.38.0",
-    "google-auth-oauthlib==1.2.1"
-]
+def install_requirements() -> None:
+    req = os.path.join(os.path.dirname(os.path.abspath(__file__)), "requirements.txt")
+    if not os.path.exists(req):
+        print("requirements.txt не найден рядом с setup.py.")
+        sys.exit(1)
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-U", "-r", req])
 
 
-def install_packages(packages_list: list[str]):
-    for pkg in packages_list:
-        main(["install", "-U", pkg])
-
-
-if __name__ == '__main__':
-    install_packages(common_packages)
+if __name__ == "__main__":
+    install_requirements()

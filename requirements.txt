@@ -1,0 +1,26 @@
+# FunPay Vertex — зависимости времени выполнения
+# Актуально после Фазы 0 (удалены Fragment/TON/Bybit/Fake Price).
+# Установка:  pip install -r requirements.txt
+#
+# Рекомендуемый Python: 3.11 (под него подобраны пины исходного проекта).
+
+# --- Telegram панель управления ---
+pyTelegramBotAPI==4.8.0
+
+# --- HTTP / парсинг FunPay ---
+requests>=2.28,<3
+requests-toolbelt>=0.10.1        # MultipartEncoder — загрузка изображений в чат FunPay
+beautifulsoup4>=4.11.1           # парсер html.parser (стандартный), lxml больше не нужен
+
+# --- Изображения (chat-sync: конвертация webp->jpeg, ресайз) ---
+Pillow>=9.3.0
+
+# --- Утилиты ---
+colorama>=0.4.6                  # цветной вывод в консоль
+psutil>=5.9.4                    # /sys, restart/shutdown
+cachetools>=5.3.0                # TTLCache в демпере и активаторе кодов
+
+# --- Google Sheets (учёт заказов) ---
+gspread==6.2.0
+oauth2client==4.1.3              # авторизация сервис-аккаунта (устар.; заменим на google-auth в Фазе 1)
+APScheduler>=3.10,<4             # ежедневная сверка оплаченных заказов
