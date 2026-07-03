@@ -240,7 +240,10 @@ class ChatSync:
                 logger.debug("TRACEBACK", exc_info=True)
                 continue
             try:
-                if data.full_name != SPECIAL_SYMBOL:
+                # set_my_name есть только в pyTelegramBotAPI >= 4.12 (у нас 4.8.0 — метода нет).
+                # Это лишь косметика (единое имя ботов-мостиков) и на синхронизацию чатов не влияет,
+                # поэтому просто пропускаем, если метод недоступен — без спама ошибками в логе.
+                if hasattr(bot, "set_my_name") and data.full_name != SPECIAL_SYMBOL:
                     bot.set_my_name(SPECIAL_SYMBOL)
                     time.sleep(0.5)
             except:

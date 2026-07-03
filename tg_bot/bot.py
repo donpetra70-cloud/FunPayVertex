@@ -34,9 +34,17 @@ class TGBot:
         self.bot = telebot.TeleBot(self.vertex.MAIN_CFG["Telegram"]["token"], parse_mode="HTML",
                                    allow_sending_without_reply=True, num_threads=5)
 
-        if vertex.MAIN_CFG["Telegram"]["proxy"]:
-            telebot.apihelper.proxy = {"https": vertex.MAIN_CFG["Telegram"]["proxy"],
-                                       "http": vertex.MAIN_CFG["Telegram"]["proxy"]}
+        # Прокси для Telegram. apihelper.proxy — ГЛОБАЛЬНЫЙ (читается telebot'ом на каждый
+        # запрос), поэтому одним присваиванием он покрывает и главного бота, и ВСЕХ ботов
+        # чат-синка. Приоритет: явный ключ [Telegram] proxy; иначе — общий прокси из секции
+        # [Proxy] (тот же, что и для FunPay), т.е. достаточно включить [Proxy] enable = 1.
+        tg_proxy = (vertex.MAIN_CFG["Telegram"]["proxy"] or "").strip()
+        if tg_proxy:
+            telebot.apihelper.proxy = {"https": tg_proxy, "http": tg_proxy}
+        elif vertex.proxy:
+            telebot.apihelper.proxy = dict(vertex.proxy)
+        if telebot.apihelper.proxy:
+            logger.info("Telegram: запросы направлены через прокси (главный бот + боты чат-синка).")
 
         self.file_handlers = {}  # хэндлеры, привязанные к получению файла.
         self.attempts = {}  # {user_id: attempts} - попытки авторизации в Telegram ПУ.
@@ -1047,6 +1055,17 @@ class TGBot:
         """
         Запускает поллинг.
         """
+        # Пробуем достучаться до Telegram (через прокси, если он включён) ДО поллинга —
+        # чтобы в логе явно было видно, работает ли прокси, и не гадать «нужен ли VPN».
+        via = " через прокси" if telebot.apihelper.proxy else ""
+        try:
+            me = self.bot.get_me()
+            logger.info(f"Telegram доступен{via}: подключён как @{me.username}.")
+        except Exception:
+            logger.error(f"Не удалось подключиться к Telegram{via}. "
+                         f"Проверьте прокси/токен/сеть (без VPN Telegram может быть недоступен).")
+            logger.debug("TRACEBACK", exc_info=True)
+
         self.send_notification(_("bot_started"), notification_type=utils.NotificationTypes.bot_start)
         try:
             logger.info(_("log_tg_started", self.bot.user.username))
