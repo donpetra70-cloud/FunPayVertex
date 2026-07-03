@@ -777,10 +777,6 @@ ADVANCED_GREETINGS_EDIT_LOT = "88"
 Callback для редактирования лота из продвинутого приветствия.
 """
 
-ADUMP_EDIT_RATE = "89"
-
-ADUMP_RATE_SETTINGS = "90"
-
 ADUMP_EDIT_LOT_PRODUCT_PRICE = "91"
 
 ADUMP_EDIT_LOT_MARKUP = "92"

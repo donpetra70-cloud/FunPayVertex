@@ -164,11 +164,7 @@ def dump(vertex: Vertex, lot_id: str, lots_table: list[FunPayAPI.types.LotShortc
         only_online = vertex.ADUMP_CFG.getboolean(lot_id, "only_online")
         product_price_raw = vertex.ADUMP_CFG.get(lot_id, "product_price")
         markup_raw = vertex.ADUMP_CFG.get(lot_id, "markup")
-        try:
-            rate = vertex.MAIN_CFG['FunPay'].getfloat("rate") if vertex.account.currency == "RUB" else 1
-        except:
-            rate = None if vertex.account.currency == "RUB" else 1
-        
+
         # Получение и проверка занчений из конфига
         try:
             max_price_limit = float(max_raw) if max_raw else None
@@ -207,10 +203,10 @@ def dump(vertex: Vertex, lot_id: str, lots_table: list[FunPayAPI.types.LotShortc
             filter_name = field.split("[")[1].rstrip("]")
             filters[f"data-f-{filter_name}"] = value.lower()
         
-        withdraw_comission = 97 if vertex.account.currency == "RUB" else 94
+        withdraw_comission = 94
         comission_percent = 100 - ((lot.price / lot.table_price) * 100)
-        if min_price_limit is None and all([product_price, markup, rate]):
-            min_price_limit = product_price * rate * markup / withdraw_comission * 100 / (100 - comission_percent) * 100
+        if min_price_limit is None and all([product_price, markup]):
+            min_price_limit = product_price * markup / withdraw_comission * 100 / (100 - comission_percent) * 100
         
         re_filter = vertex.ADUMP_CFG.get(lot_id, "lots_filter")
         def re_filter_func(text: str) -> bool:

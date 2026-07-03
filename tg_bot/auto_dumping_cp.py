@@ -43,19 +43,14 @@ def init_auto_dumping_cp(vtx: Vertex, *args):
         lot = vtx.profile.get_lot(lot_id)
         lot_title = lot_fields.title_ru or (lot.title if lot else lot_id)
             
-        try:
-            rate = vtx.MAIN_CFG['FunPay'].getfloat("rate") if vtx.account.currency == "RUB" else 1
-        except:
-            rate = None if vtx.account.currency == "RUB" else 1
-            
-        withdraw_comission = 97 if vtx.account.currency == "RUB" else 94
+        withdraw_comission = 94
         product_price_raw = vtx.ADUMP_CFG.get(lot_id, "product_price")
         markup_raw = vtx.ADUMP_CFG.get(lot_id, "markup")
         min_raw = vtx.ADUMP_CFG.get(lot_id, "min_limit")
-        if not min_raw and all([product_price_raw, markup_raw, rate]):
+        if not min_raw and all([product_price_raw, markup_raw]):
             comission_percent = 100 - ((lot_fields.price / lot_fields.table_price) * 100)
             markup = 1 + (float(markup_raw) / 100)
-            min_limit = round(float(product_price_raw) * rate * markup / withdraw_comission * 100 / (100 - comission_percent) * 100, 2)
+            min_limit = round(float(product_price_raw) * markup / withdraw_comission * 100 / (100 - comission_percent) * 100, 2)
         else:
             min_limit = min_raw or "❌"
 
@@ -439,68 +434,6 @@ def init_auto_dumping_cp(vtx: Vertex, *args):
         logger.info(_("adump_min_limit_changed", lot_id, min_limit))
     
     
-    def rate_settings(c: CallbackQuery):
-        try:
-            rate = vtx.MAIN_CFG['FunPay'].getfloat("rate")
-        except:
-            rate = None
-        
-        bot.edit_message_text(
-            text=f"<b>💵 Текущий курс:</b> <code>{rate or 'не установлен'}</code>",
-            reply_markup=skb.ADUMP_RATE_SETTINGS(),
-            chat_id=c.message.chat.id,
-            message_id=c.message.id,
-        )
-    
-    
-    def act_edit_rate(c: CallbackQuery):
-        bot.edit_message_text(
-            text="<b>📝 Введи новый курс:</b>",
-            chat_id=c.message.chat.id,
-            message_id=c.message.id,
-        )
-        tg.set_state(c.message.chat.id, c.message.id, c.from_user.id, "adump_edit_rate")
-    
-    
-    def edit_rate(m: Message):
-        tg.clear_state(m.chat.id, m.from_user.id)
-        try:
-            rate = float(m.text.replace(",", "."))
-        except ValueError:
-            bot.send_message(m.chat.id, "Неверный формат")
-            return
-        
-        vtx.MAIN_CFG['FunPay']['rate'] = str(rate)
-        vtx.save_config(vtx.MAIN_CFG, "configs/_main.cfg")
-        bot.send_message(m.chat.id, "Курс изменен")
-        
-        withdraw_comission = 1.03 if vtx.account.currency == "RUB" else 1.06
-        rate = rate if vtx.account.currency == "RUB" else 1
-        
-        for lot_id in vtx.ADUMP_CFG.sections():
-            enabled = vtx.ADUMP_CFG.getint(lot_id, "enabled")
-            static = vtx.ADUMP_CFG.getint(lot_id, "static")
-            if not enabled or not static:
-                continue
-            
-            product_price_raw = vtx.ADUMP_CFG.get(lot_id, "product_price")
-            markup_raw = vtx.ADUMP_CFG.get(lot_id, "markup")
-            if not product_price_raw or not markup_raw:
-                continue
-            
-            try:
-                lot_fields = vtx.account.get_lot_fields(int(lot_id))
-                markup = 1 + (float(markup_raw) / 100)
-                new_price = round(float(product_price_raw) * markup * rate * withdraw_comission, 3)
-                if lot_fields.price != new_price:
-                    lot_fields.price = new_price
-                    vtx.account.save_lot(lot_fields)
-                
-            except Exception as e:
-                print(e)
-                continue
-    
-    
     def act_edit_lot_price(c: CallbackQuery):
         """
         Открывает меню изменения закупочной цены лота.
@@ -723,10 +656,6 @@ def init_auto_dumping_cp(vtx: Vertex, *args):
 
     tg.cbq_handler(act_edit_min_limit, lambda c: c.data.startswith(f"{CBT.EDIT_AUTO_DUMPING_MIN_LIMIT}:"))
     tg.msg_handler(edit_min_limit, func=lambda m: tg.check_state(m.chat.id, m.from_user.id, CBT.EDIT_AUTO_DUMPING_MIN_LIMIT))
-    
-    tg.cbq_handler(rate_settings, lambda c: c.data == CBT.ADUMP_RATE_SETTINGS)
-    tg.cbq_handler(act_edit_rate, lambda c: c.data == CBT.ADUMP_EDIT_RATE)
-    tg.msg_handler(edit_rate, func=lambda m: tg.check_state(m.chat.id, m.from_user.id, "adump_edit_rate"))
     
     tg.cbq_handler(act_edit_lot_price, lambda c: c.data.startswith(f"{CBT.ADUMP_EDIT_LOT_PRODUCT_PRICE}:"))
     tg.msg_handler(edit_lot_price, func=lambda m: tg.check_state(m.chat.id, m.from_user.id, CBT.ADUMP_EDIT_LOT_PRODUCT_PRICE))

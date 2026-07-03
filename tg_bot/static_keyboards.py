@@ -63,13 +63,6 @@ def CONFIGS_UPLOADER() -> K:
 
 def ADUMP_SETTINGS() -> K:
     return K()\
-        .add(B("💵 Настройки курса", callback_data=CBT.ADUMP_RATE_SETTINGS)) \
         .add(B(_("admp_edit_autodumping"), callback_data=f"{CBT.ADUMP_CATEGORIES_LIST}:0")) \
         .add(B(_("admp_add_autodumping"), callback_data=f"{CBT.ADD_ADUMP_LOT}:0")) \
         .add(B(_("gl_back"), callback_data=CBT.MAIN2))
-
-
-def ADUMP_RATE_SETTINGS() -> K:
-    return K()\
-        .add(B("✏️ Изменить курс", callback_data=CBT.ADUMP_EDIT_RATE)) \
-        .add(B(_("gl_back"), callback_data=f"{CBT.CATEGORY}:adp"))
