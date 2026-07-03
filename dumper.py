@@ -18,6 +18,7 @@ import colorama
 import sys
 import os
 from vertex import Vertex
+from Utils.db import Database
 import Utils.exceptions as excs
 from cachetools import TTLCache
 
@@ -74,7 +75,8 @@ ERRORED_LOTS_CACHE: TTLCache[str, bool] = TTLCache(maxsize=1000, ttl=60 * 10)
 
 def update_configs(vertex: Vertex):
     vertex.MAIN_CFG = cfg_loader.load_main_config("configs/_main.cfg")
-    vertex.ADUMP_CFG = cfg_loader.load_auto_dumping_config("configs/auto_dumping.cfg")
+    # ADUMP_CFG больше НЕ перечитываем из файла: настройки демпинга теперь в БД (шим DumpingSettings
+    # читает их живьём каждый цикл). Перезапись затёрла бы шим обычным ConfigParser.
 
 
 def round_up(value: float, decimal_places: int) -> float:
@@ -99,6 +101,17 @@ def dumping_loop(vertex: Vertex):
                 continue
 
             vertex.update_lots_and_categories()
+            # Авто-регистрация новых лотов FunPay в настройки демпинга с enabled=0: новый лот
+            # появляется в панели без перезапуска, но цены НЕ трогаются, пока пользователь сам не
+            # включит тумблер. Отключается флагом meta 'dumping_autoregister'='0'.
+            if getattr(vertex, "db", None) and vertex.db.get_meta("dumping_autoregister") != "0":
+                try:
+                    vertex.db.register_missing_dumping_lots(
+                        [(l.id, getattr(l, "description", "") or "") for l in vertex.tg_profile.get_lots()],
+                        enabled=0)
+                except Exception:
+                    logger.debug("TRACEBACK", exc_info=True)
+
             auto_dumping_lots = vertex.ADUMP_CFG.sections()
             for subcategory, lots in vertex.tg_profile.get_sorted_lots(2).items():
                 try:
@@ -279,6 +292,16 @@ if __name__ == "__main__":
             advanced_greetings_config = _empty_config,
             version="dumper"
         )
+        # Настройки демпинга — из общей БД (а не из файла): даём демперу свой Database и
+        # подменяем ADUMP_CFG на шим. Так уходит гонка записи конфига с основным ботом.
+        try:
+            vertex.db = Database("storage/vertex.db")
+        except Exception:
+            vertex.db = None
+            logger.error("Демпер: не удалось открыть БД настроек демпинга.")
+            logger.debug("TRACEBACK", exc_info=True)
+        vertex._migrate_dumping()   # файл -> БД (разово, под флагом) + подмена ADUMP_CFG на шим
+
         paused_exists = getattr(vertex, "paused", None)
         if paused_exists is not None:
             vertex.paused = MAIN_CFG['FunPay'].getboolean('paused')

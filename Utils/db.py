@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import configparser
 import logging
 import os
 import sqlite3
@@ -24,6 +25,45 @@ from typing import Any, Iterable
 logger = logging.getLogger("FPV.db")
 
 DEFAULT_DB_PATH = "storage/vertex.db"
+
+# ---- настройки автодемпинга (таблица dumping_settings) ----
+# 11 «живых» полей секции лота из старого configs/auto_dumping.cfg
+# (мёртвые fakePrice/realPrice из удалённого Fake Price НЕ переносим).
+_DUMPING_COLS = ("name", "enabled", "only_online", "only_autodelivery", "static",
+                 "dumping_percent", "max_limit", "min_limit", "lots_filter",
+                 "product_price", "markup")
+_DUMPING_BOOL_COLS = frozenset(("enabled", "only_online", "only_autodelivery", "static"))
+# Шаблон по умолчанию при добавлении лота (как старый add_lot в панели).
+_DUMPING_DEFAULTS = {
+    "name": "", "enabled": 1, "only_online": 0, "only_autodelivery": 0, "static": 0,
+    "dumping_percent": "1.0", "max_limit": "", "min_limit": "", "lots_filter": "",
+    "product_price": "", "markup": "",
+}
+_BOOL_TRUE = frozenset(("1", "yes", "true", "on"))
+_BOOL_FALSE = frozenset(("0", "no", "false", "off", ""))
+_UNSET = object()   # маркер «fallback не передан» (как configparser._UNSET)
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def _to_db_bool(v) -> int:
+    return 1 if str(v).strip().lower() in _BOOL_TRUE else 0
+
+
+def _dumping_rows_from_cfg(cfg) -> list[dict]:
+    """ConfigParser -> список строк dumping_settings (только 11 живых полей; секции = цифры)."""
+    rows = []
+    for section in cfg.sections():
+        if not str(section).isdigit():
+            continue
+        d = {"lot_id": int(section)}
+        for c in _DUMPING_COLS:
+            raw = cfg.get(section, c, fallback=_DUMPING_DEFAULTS[c])
+            d[c] = _to_db_bool(raw) if c in _DUMPING_BOOL_COLS else ("" if raw is None else str(raw))
+        rows.append(d)
+    return rows
 
 
 class Database:
@@ -78,6 +118,22 @@ class Database:
                 CREATE TABLE IF NOT EXISTS meta (
                     key    TEXT PRIMARY KEY,
                     value  TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS dumping_settings (
+                    lot_id            INTEGER PRIMARY KEY,
+                    name              TEXT    DEFAULT '',
+                    enabled           INTEGER DEFAULT 0,
+                    only_online       INTEGER DEFAULT 0,
+                    only_autodelivery INTEGER DEFAULT 0,
+                    static            INTEGER DEFAULT 0,
+                    dumping_percent   TEXT    DEFAULT '1.0',
+                    max_limit         TEXT    DEFAULT '',
+                    min_limit         TEXT    DEFAULT '',
+                    lots_filter       TEXT    DEFAULT '',
+                    product_price     TEXT    DEFAULT '',
+                    markup            TEXT    DEFAULT '',
+                    updated_at        TEXT
                 );
                 """
             )
@@ -214,3 +270,241 @@ class Database:
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
                 (key, str(value)),
             )
+
+    # ------------------------------------------------------ dumping_settings
+    def list_dumping_lot_ids(self) -> list[str]:
+        with self._connect() as conn:
+            return [str(r[0]) for r in conn.execute(
+                "SELECT lot_id FROM dumping_settings ORDER BY rowid;").fetchall()]
+
+    def get_dumping_lot(self, lot_id) -> sqlite3.Row | None:
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT * FROM dumping_settings WHERE lot_id = ?;", (int(lot_id),)
+            ).fetchone()
+
+    def get_all_dumping_lots(self) -> list[sqlite3.Row]:
+        with self._connect() as conn:
+            return conn.execute("SELECT * FROM dumping_settings ORDER BY rowid;").fetchall()
+
+    def dumping_count(self) -> int:
+        with self._connect() as conn:
+            return conn.execute("SELECT COUNT(*) FROM dumping_settings;").fetchone()[0]
+
+    def add_dumping_lot(self, lot_id, **overrides) -> bool:
+        """Идемпотентно добавляет лот в настройки демпинга (INSERT OR IGNORE) с дефолтным шаблоном
+        (как старый add_lot). overrides переопределяют дефолты. True, если строка была новой."""
+        vals = dict(_DUMPING_DEFAULTS)
+        for k, v in overrides.items():
+            if k in vals:
+                vals[k] = _to_db_bool(v) if k in _DUMPING_BOOL_COLS else ("" if v is None else str(v))
+        cols = ("lot_id",) + _DUMPING_COLS + ("updated_at",)
+        row = [int(lot_id)] + [vals[c] for c in _DUMPING_COLS] + [_now()]
+        with self._write_lock, self._connect() as conn:
+            cur = conn.execute(
+                f"INSERT OR IGNORE INTO dumping_settings({', '.join(cols)}) "
+                f"VALUES ({', '.join('?' * len(cols))});", row)
+            return cur.rowcount > 0
+
+    def set_dumping_field(self, lot_id, key: str, value) -> bool:
+        """Обновляет одно поле (key из белого списка _DUMPING_COLS). True, если строка есть и обновлена."""
+        if key not in _DUMPING_COLS:
+            return False
+        value = _to_db_bool(value) if key in _DUMPING_BOOL_COLS else ("" if value is None else str(value))
+        with self._write_lock, self._connect() as conn:
+            cur = conn.execute(
+                f"UPDATE dumping_settings SET {key} = ?, updated_at = ? WHERE lot_id = ?;",
+                (value, _now(), int(lot_id)))
+            return cur.rowcount > 0
+
+    def delete_dumping_lot(self, lot_id) -> bool:
+        with self._write_lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM dumping_settings WHERE lot_id = ?;", (int(lot_id),))
+            return cur.rowcount > 0
+
+    def register_missing_dumping_lots(self, lots: Iterable[tuple], enabled: int = 0) -> int:
+        """Добавляет отсутствующие лоты (INSERT OR IGNORE), enabled по умолчанию 0 (авто-регистрация
+        новых лотов FunPay). lots: итерабельный (lot_id, name). Возвращает число реально добавленных."""
+        vals = dict(_DUMPING_DEFAULTS)
+        vals["enabled"] = 1 if enabled else 0
+        cols = ("lot_id",) + _DUMPING_COLS + ("updated_at",)
+        added = 0
+        with self._write_lock, self._connect() as conn:
+            now = _now()
+            for lot_id, name in lots:
+                try:
+                    lid = int(lot_id)
+                except (TypeError, ValueError):
+                    continue
+                row = [lid] + [(name or "") if c == "name" else vals[c] for c in _DUMPING_COLS] + [now]
+                cur = conn.execute(
+                    f"INSERT OR IGNORE INTO dumping_settings({', '.join(cols)}) "
+                    f"VALUES ({', '.join('?' * len(cols))});", row)
+                added += cur.rowcount
+        return added
+
+    def replace_all_dumping(self, cfg) -> int:
+        """Полностью заменяет настройки демпинга из ConfigParser (для загрузки конфига файлом)."""
+        rows = _dumping_rows_from_cfg(cfg)
+        cols = ("lot_id",) + _DUMPING_COLS + ("updated_at",)
+        with self._write_lock, self._connect() as conn:
+            now = _now()
+            conn.execute("DELETE FROM dumping_settings;")
+            for r in rows:
+                conn.execute(
+                    f"INSERT OR REPLACE INTO dumping_settings({', '.join(cols)}) "
+                    f"VALUES ({', '.join('?' * len(cols))});",
+                    [r["lot_id"]] + [r[c] for c in _DUMPING_COLS] + [now])
+        return len(rows)
+
+    def import_dumping_from_config(self, cfg) -> int:
+        """Разовый импорт auto_dumping.cfg в БД под флагом meta 'dumping_migrated'.
+        Идемпотентно и потокобезопасно (флаг ставится в той же транзакции: если бот и демпер
+        стартуют одновременно, второй увидит флаг и не задублирует). Возвращает число секций."""
+        cols = ("lot_id",) + _DUMPING_COLS + ("updated_at",)
+        with self._write_lock, self._connect() as conn:
+            done = conn.execute("SELECT value FROM meta WHERE key='dumping_migrated';").fetchone()
+            if done and str(done[0]) == "1":
+                return 0
+            rows = _dumping_rows_from_cfg(cfg)
+            now = _now()
+            for r in rows:
+                conn.execute(
+                    f"INSERT OR IGNORE INTO dumping_settings({', '.join(cols)}) "
+                    f"VALUES ({', '.join('?' * len(cols))});",
+                    [r["lot_id"]] + [r[c] for c in _DUMPING_COLS] + [now])
+            conn.execute("INSERT INTO meta(key, value) VALUES('dumping_migrated','1') "
+                         "ON CONFLICT(key) DO UPDATE SET value='1';")
+        return len(rows)
+
+
+class _DumpingSection:
+    """Прокси одной строки dumping_settings для доступа вида `key in section` и section[key]
+    (нужно для keyboards.dumping_lot_panel). Если строки нет (row=None) — ведёт себя как пустая."""
+    def __init__(self, row: sqlite3.Row | None):
+        self._row = row
+
+    def __contains__(self, key) -> bool:
+        return self._row is not None and key in self._row.keys()
+
+    def __getitem__(self, key):
+        if self._row is None or key not in self._row.keys():
+            raise KeyError(key)
+        val = self._row[key]
+        if key in _DUMPING_BOOL_COLS:
+            return "1" if val else "0"
+        return "" if val is None else str(val)
+
+    def get(self, key, fallback=None):
+        return self[key] if key in self else fallback
+
+    def getboolean(self, key, fallback=None):
+        if key not in self:
+            return fallback
+        val = self._row[key]
+        return bool(val) if isinstance(val, int) else str(val).strip().lower() in _BOOL_TRUE
+
+
+class DumpingSettings:
+    """
+    Обёртка над таблицей dumping_settings, повторяющая нужное подмножество интерфейса
+    configparser.ConfigParser (sections/get/getboolean/getint/getfloat/set/add_section/
+    remove_section/__getitem__/__contains__/write). Позволяет заменить vertex.ADUMP_CFG на БД,
+    почти не трогая код панели/демпера/клавиатур.
+
+    Чтения ВСЕГДА живые из БД — поэтому исчезает и гонка записи конфига между процессами
+    (бот и демпер), и устаревание in-memory копии (перезапуск для подхвата чужих правок не нужен).
+    """
+    def __init__(self, db: "Database"):
+        self._db = db
+
+    # --- чтение ---
+    def sections(self) -> list[str]:
+        return self._db.list_dumping_lot_ids()
+
+    def has_section(self, lot_id) -> bool:
+        return self._db.get_dumping_lot(lot_id) is not None
+
+    def _row_or_fallback(self, lot_id, fallback):
+        row = self._db.get_dumping_lot(lot_id)
+        if row is None and fallback is _UNSET:
+            raise configparser.NoSectionError(str(lot_id))
+        return row
+
+    def get(self, lot_id, key, fallback=_UNSET):
+        row = self._row_or_fallback(lot_id, fallback)
+        if row is None:
+            return fallback
+        if key not in row.keys():
+            if fallback is not _UNSET:
+                return fallback
+            raise configparser.NoOptionError(key, str(lot_id))
+        val = row[key]
+        if key in _DUMPING_BOOL_COLS:
+            return "1" if val else "0"
+        return "" if val is None else str(val)
+
+    def getboolean(self, lot_id, key, fallback=_UNSET):
+        row = self._row_or_fallback(lot_id, fallback)
+        if row is None:
+            return fallback
+        if key not in row.keys():
+            if fallback is not _UNSET:
+                return fallback
+            raise configparser.NoOptionError(key, str(lot_id))
+        val = row[key]
+        if isinstance(val, int):
+            return bool(val)
+        s = str(val).strip().lower()
+        if s in _BOOL_TRUE:
+            return True
+        if s in _BOOL_FALSE and s != "":
+            return False
+        raise ValueError(f"Not a boolean: {val!r}")
+
+    def getint(self, lot_id, key, fallback=_UNSET):
+        row = self._row_or_fallback(lot_id, fallback)
+        if row is None:
+            return fallback
+        if key not in row.keys():
+            if fallback is not _UNSET:
+                return fallback
+            raise configparser.NoOptionError(key, str(lot_id))
+        return int(row[key])
+
+    def getfloat(self, lot_id, key, fallback=_UNSET):
+        row = self._row_or_fallback(lot_id, fallback)
+        if row is None:
+            return fallback
+        if key not in row.keys():
+            if fallback is not _UNSET:
+                return fallback
+            raise configparser.NoOptionError(key, str(lot_id))
+        return float(row[key])   # float('') кинет ValueError — как configparser (fallback к пустому не применяется)
+
+    def __getitem__(self, lot_id):
+        return _DumpingSection(self._db.get_dumping_lot(lot_id))
+
+    def __contains__(self, lot_id) -> bool:
+        return self.has_section(lot_id)
+
+    # --- запись ---
+    def set(self, lot_id, key, value):
+        if not self._db.set_dumping_field(lot_id, key, value):
+            if self._db.get_dumping_lot(lot_id) is None:
+                raise configparser.NoSectionError(str(lot_id))
+            # ключ не из белого списка (напр. мёртвые fakePrice/realPrice) — молча игнорируем
+
+    def add_section(self, lot_id):
+        self._db.add_dumping_lot(lot_id)
+
+    def remove_section(self, lot_id) -> bool:
+        return self._db.delete_dumping_lot(lot_id)
+
+    def replace_all(self, cfg) -> int:
+        """Заменить все настройки демпинга из ConfigParser (для загрузки конфига файлом)."""
+        return self._db.replace_all_dumping(cfg)
+
+    def write(self, fp=None):
+        """No-op: запись идёт в БД по каждой операции. save_config(ADUMP_CFG) теперь не нужен."""
+        return None

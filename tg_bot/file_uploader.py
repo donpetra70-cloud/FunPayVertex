@@ -268,8 +268,12 @@ def init_uploader(vertex: Vertex):
             logger.debug("TRACEBACK", exc_info=True)
             return
 
-        vertex.ADUMP_CFG = new_config
-        vertex.save_config(vertex.ADUMP_CFG, "configs/auto_dumping.cfg")
+        if hasattr(vertex.ADUMP_CFG, "replace_all"):
+            # Настройки демпинга в БД (шим): пишем загруженный конфиг в БД, файл-бэкап не трогаем.
+            vertex.ADUMP_CFG.replace_all(new_config)
+        else:
+            vertex.ADUMP_CFG = new_config
+            vertex.save_config(vertex.ADUMP_CFG, "configs/auto_dumping.cfg")
 
         logger.info(f"Пользователь $MAGENTA@{m.from_user.username} (id: {m.from_user.id})$RESET "
                     f"загрузил в бота и установил конфиг авто-демпинга.")

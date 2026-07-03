@@ -24,7 +24,7 @@ import handlers
 from locales.localizer import Localizer
 
 from Utils import vertex_tools
-from Utils.db import Database
+from Utils.db import Database, DumpingSettings
 import tg_bot.bot
 
 from threading import Thread
@@ -579,6 +579,8 @@ class Vertex(object):
             logger.debug("TRACEBACK", exc_info=True)
             self.db = None
 
+        self._migrate_dumping()   # настройки автодемпинга: файл -> БД (разово) + подмена ADUMP_CFG на шим
+
         self.add_handlers_from_plugin(handlers)
         #self.add_handlers_from_plugin(announcements)
         #self.load_plugins()
@@ -650,6 +652,27 @@ class Vertex(object):
         self.runner.make_msg_requests = False if self.old_mode_enabled else True
         self.runner.last_messages_ids = {}
 
+    def _migrate_dumping(self) -> None:
+        """
+        Переносит настройки автодемпинга из configs/auto_dumping.cfg в БД (разово, под флагом meta
+        'dumping_migrated') и подменяет self.ADUMP_CFG на обёртку DumpingSettings поверх БД.
+        После этого настройки демпинга читаются/пишутся живьём из БД — уходит гонка записи конфига
+        между ботом и демпером и устаревание (перезапуск ради чужих правок больше не нужен).
+        Старый auto_dumping.cfg остаётся на диске как бэкап для отката.
+        """
+        if not self.db:
+            return
+        try:
+            cfg = self.ADUMP_CFG
+            if isinstance(cfg, configparser.ConfigParser):
+                n = self.db.import_dumping_from_config(cfg)
+                if n:
+                    logger.info(f"$MAGENTAНастройки демпинга перенесены в БД: {n} лот(ов).")
+            self.ADUMP_CFG = DumpingSettings(self.db)
+        except Exception:
+            logger.error("Не удалось перенести настройки демпинга в БД — оставляю файловый конфиг.")
+            logger.debug("TRACEBACK", exc_info=True)
+
     @staticmethod
     def save_config(config: configparser.ConfigParser, file_path: str) -> None:
         """
@@ -658,6 +681,11 @@ class Vertex(object):
         :param config: объект конфига.
         :param file_path: путь до файла, в который нужно сохранить конфиг.
         """
+        # Настройки демпинга теперь в БД (ADUMP_CFG = DumpingSettings, не ConfigParser) — запись идёт
+        # по каждой операции, поэтому старые save_config(vtx.ADUMP_CFG, ...) должны быть no-op, а не
+        # затирать файл-бэкап. Реальные ConfigParser (MAIN_CFG и т.п.) сохраняются как прежде.
+        if not isinstance(config, configparser.ConfigParser):
+            return
         with open(file_path, "w", encoding="utf-8") as f:
             config.write(f)
 
