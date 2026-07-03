@@ -17,6 +17,7 @@ from FunPayAPI.updater.events import *
 
 from tg_bot import utils, keyboards
 from Utils import vertex_tools
+from Utils import orders
 from locales.localizer import Localizer
 from threading import Thread
 import configparser
@@ -778,30 +779,21 @@ def check_products_amount_handler(v: Vertex, e: NewOrderEvent, *args):
 
 
 def write_order_to_sheet(v: Vertex, e: NewOrderEvent, *args):
-    spreadsheet = getattr(v, "spreadsheet", None)
-    if not spreadsheet:
-        logger.warning("Google Spreadsheet не настроен, запись заказа в таблицу пропущена.")
+    # Заказ пишется в БД (надёжно, с определением ID лота), затем выгружается в таблицу.
+    # Даже при недоступности таблицы заказ не потеряется — уйдёт при следующей синхронизации.
+    if not getattr(v, "db", None):
         return
-    
-    vertex_tools.write_order_record(
-        vertex=v,
-        spreadsheet=spreadsheet,
-        order=e.order
-    )
-    logger.info(f"Заказ #{e.order.id} записан в Google Spreadsheet.")
+    is_new = orders.register_order(v, e.order)
+    if is_new:
+        logger.info(f"Заказ #{e.order.id} записан в БД.")
+    Thread(target=orders.sync_pending_orders, args=(v,), daemon=True).start()
 
 
 def update_order_sheet_row(v: Vertex, e: OrderStatusChangedEvent, *args):
-    spreadsheet = getattr(v, "spreadsheet", None)
-    if not spreadsheet:
-        logger.warning("Google Spreadsheet не настроен, обновление строки заказа пропущено.")
+    if not getattr(v, "db", None):
         return
-    
-    vertex_tools.update_order_status(
-        spreadsheet=spreadsheet,
-        order=e.order
-    )
-    logger.info(f"Заказ #{e.order.id} обновлен в Google Spreadsheet.")
+    orders.register_status_change(v, e.order)
+    Thread(target=orders.sync_pending_orders, args=(v,), daemon=True).start()
 
 
 def init_sheet(v: Vertex, *args):
@@ -837,6 +829,15 @@ def init_sheet(v: Vertex, *args):
         logger.exception(exc)
 
 
+def start_order_tracking(v: Vertex, *args):
+    """
+    Запускает учёт заказов через БД: реестр лотов, засев из таблицы и фоновые
+    циклы синхронизации/сверки. Работает независимо от успеха подключения к Sheets
+    (реестр лотов и запись заказов в БД нужны в любом случае).
+    """
+    orders.start_order_sync(v)
+
+
 BIND_TO_INIT_MESSAGE = [save_init_chats_handler]
 
 BIND_TO_LAST_CHAT_MESSAGE_CHANGED = [old_log_msg_handler,
@@ -870,4 +871,4 @@ BIND_TO_ORDER_STATUS_CHANGED = [send_thank_u_message_handler, send_order_confirm
 
 BIND_TO_POST_DELIVERY = [send_delivery_notification_handler]
 
-BIND_TO_POST_START = [send_bot_started_notification_handler, init_sheet]
+BIND_TO_POST_START = [send_bot_started_notification_handler, init_sheet, start_order_tracking]

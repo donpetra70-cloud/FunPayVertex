@@ -441,44 +441,6 @@ def get_worksheet(spreadsheet: Spreadsheet) -> Worksheet:
     return worksheet
 
 
-def write_order_record(
-    vertex: Vertex,
-    spreadsheet: Spreadsheet,
-    order: FunPayAPI.types.OrderShortcut,
-) -> None:
-    if not spreadsheet:
-        return
-    
-    try:
-        worksheet = get_worksheet(spreadsheet)
-        now = datetime.now()
-        
-        lot_id, lot_description = None, None
-        if vertex.profile:
-            for lot in vertex.profile.get_lots():
-                if lot.title and lot.title in order.description and lot.title[10:] == order.description[10:]:
-                    lot_id, lot_description = int(lot.id), lot.description
-        
-        row_values = [
-            order.id,
-            lot_description or order.description,
-            lot_id,
-            order.price / (order.amount or 1),
-            order.amount or 1,
-            {
-                OrderStatuses.PAID: "Оплачен",
-                OrderStatuses.REFUNDED: "Возвращен",
-                OrderStatuses.CLOSED: "Закрыт",
-            }.get(order.status, "Неизвестно"),
-            now.strftime("%d.%m.%Y"),
-            now.strftime("%H:%M")
-        ]
-        worksheet.append_row(row_values)
-    except Exception as exc:
-        logger.error("Error while updating google sheet: %r", exc)
-        logger.debug("TRACEBACK", exc_info=True)
-
-
 def append_date_row(spreadsheet: Spreadsheet) -> None:
     if not spreadsheet:
         return
@@ -675,6 +637,73 @@ def check_paid_orders(v: Vertex) -> None:
             logger.debug("TRACEBACK", exc_info=True)
     
     logger.info("Paid orders check completed.")
+
+
+def _color_row_by_status(worksheet: Worksheet, spreadsheet: Spreadsheet, row_index: int, status_text: str | None) -> None:
+    """Окрашивает строку заказа по русскому тексту статуса (зелёный/красный/белый)."""
+    green_bg = {"red": 0.85, "green": 0.94, "blue": 0.84}
+    red_bg = {"red": 0.98, "green": 0.80, "blue": 0.80}
+    white_bg = {"red": 1.0, "green": 1.0, "blue": 1.0}
+    s = (status_text or "").strip().lower()
+    if s == "закрыт":
+        bg = green_bg
+    elif s == "возвращен":
+        bg = red_bg
+    else:
+        bg = white_bg
+    sheet_id = worksheet._properties["sheetId"]
+    spreadsheet.batch_update({"requests": [{
+        "repeatCell": {
+            "range": {"sheetId": sheet_id, "startRowIndex": row_index - 1, "endRowIndex": row_index,
+                      "startColumnIndex": 0, "endColumnIndex": 8},
+            "cell": {"userEnteredFormat": {"backgroundColor": bg}},
+            "fields": "userEnteredFormat.backgroundColor",
+        }
+    }]})
+
+
+def upsert_order_row(spreadsheet: Spreadsheet, row: dict) -> None:
+    """
+    Идемпотентно записывает заказ в таблицу:
+    - если строки с таким ID заказа нет — добавляет новую (с ID лота и цветом по статусу);
+    - если строка есть — обновляет статус и цвет (не трогая остальные ячейки).
+    """
+    if not spreadsheet:
+        return
+    worksheet = get_worksheet(spreadsheet)
+    order_id_str = str(row.get("order_id"))
+    col_ids = worksheet.col_values(1)
+
+    try:
+        row_index = col_ids.index(order_id_str) + 1
+    except ValueError:
+        row_index = None
+
+    if row_index is None:
+        row_values = [
+            order_id_str,
+            row.get("lot_title") or row.get("description") or "",
+            row.get("lot_id"),
+            row.get("unit_price"),
+            row.get("amount") or 1,
+            row.get("status") or "",
+            row.get("order_date") or "",
+            row.get("order_time") or "",
+        ]
+        worksheet.append_row(row_values)
+        _color_row_by_status(worksheet, spreadsheet, len(col_ids) + 1, row.get("status"))
+    else:
+        worksheet.update_cell(row_index, 6, row.get("status") or "")
+        _color_row_by_status(worksheet, spreadsheet, row_index, row.get("status"))
+
+
+def get_sheet_order_ids(spreadsheet: Spreadsheet) -> list[str]:
+    """Возвращает список ID заказов, уже присутствующих в таблице (без строки заголовка)."""
+    if not spreadsheet:
+        return []
+    worksheet = get_worksheet(spreadsheet)
+    ids = worksheet.col_values(1)
+    return [str(i).strip() for i in ids[1:] if str(i).strip()]
 
 
 def is_spam(message_text: str) -> bool:

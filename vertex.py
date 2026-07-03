@@ -24,6 +24,7 @@ import handlers
 from locales.localizer import Localizer
 
 from Utils import vertex_tools
+from Utils.db import Database
 import tg_bot.bot
 
 from threading import Thread
@@ -238,6 +239,10 @@ class Vertex(object):
 
         self.plugins: dict[str, PluginData] = {}
         #self.disabled_plugins = vertex_tools.load_disabled_plugins()
+
+        # Локальная БД (единый источник правды для заказов). Создаётся в init().
+        self.db: Database | None = None
+        self.spreadsheet = None
 
     def __init_account(self) -> None:
         """
@@ -566,6 +571,14 @@ class Vertex(object):
         Инициализирует вертекс: регистрирует хэндлеры, инициализирует и запускает Telegram бота,
         получает данные аккаунта и профиля.
         """
+        try:
+            self.db = Database("storage/vertex.db")
+            logger.info("$MAGENTAБаза данных инициализирована (storage/vertex.db).")
+        except Exception:
+            logger.error("Не удалось инициализировать БД. Учёт заказов через БД отключён.")
+            logger.debug("TRACEBACK", exc_info=True)
+            self.db = None
+
         self.add_handlers_from_plugin(handlers)
         #self.add_handlers_from_plugin(announcements)
         #self.load_plugins()
