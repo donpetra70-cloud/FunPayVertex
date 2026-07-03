@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING
 
 from FunPayAPI.common.enums import OrderStatuses
 from Utils import vertex_tools
-from Utils.lot_matcher import resolve_lot
+from Utils.lot_matcher import match_lot
 
 if TYPE_CHECKING:
     from vertex import Vertex
@@ -64,30 +64,65 @@ def refresh_lot_registry(v: "Vertex") -> int:
         return 0
 
 
-def resolve_order_lot(v: "Vertex", description: str) -> tuple[int | None, str | None]:
-    """Определяет (lot_id, title) по описанию заказа через реестр лотов в БД."""
+def resolve_order_lot(v: "Vertex", description: str) -> dict:
+    """
+    Определяет ID лота по описанию заказа через реестр лотов в БД.
+    Возвращает dict от match_lot: lot_id, title, ambiguous, tied_ids.
+    """
+    empty = {"lot_id": None, "title": None, "ambiguous": False, "tied_ids": []}
     db = getattr(v, "db", None)
     if not db:
-        return None, None
+        return empty
     try:
         candidates = [(r["lot_id"], r["title"]) for r in db.get_lots()]
     except Exception:
-        return None, None
-    return resolve_lot(description, candidates)
+        return empty
+    return match_lot(description, candidates)
+
+
+def _notify_lot_unresolved(v: "Vertex", order, match: dict, notify: bool) -> None:
+    """Логирует (и при notify=True шлёт в Telegram) неопределённый/неоднозначный ID лота."""
+    if match["ambiguous"]:
+        logger.warning("Заказ %s: ID лота НЕОДНОЗНАЧЕН (совпали лоты %s) по описанию %r.",
+                       order.id, match["tied_ids"], order.description)
+    else:
+        logger.warning("Заказ %s: не удалось определить ID лота по описанию %r.",
+                       order.id, order.description)
+    if not notify:
+        return
+    tg = getattr(v, "telegram", None)
+    if not tg:
+        return
+    try:
+        from tg_bot.utils import NotificationTypes, escape
+        text = (f"⚠️ <b>Заказ <code>{order.id}</code>: не определён ID лота для таблицы</b>\n"
+                f"<code>{escape(str(order.description))}</code>")
+        if match["ambiguous"]:
+            ids = ", ".join(str(i) for i in match["tied_ids"])
+            text += f"\n\nСовпало несколько лотов: <code>{ids}</code>\nПроверьте строку в таблице вручную."
+        else:
+            text += "\n\nЛот не найден в реестре. Проверьте строку в таблице вручную."
+        tg.send_notification(text, notification_type=NotificationTypes.critical)
+    except Exception:
+        logger.debug("TRACEBACK", exc_info=True)
 
 
 # --------------------------------------------------------- регистрация заказов
-def register_order(v: "Vertex", order) -> bool:
+def register_order(v: "Vertex", order, notify: bool = False) -> bool:
     """
     Идемпотентно регистрирует заказ в БД с определением ID лота.
     order — OrderShortcut (из события нового заказа или из get_sells).
+    notify=True (только для живых новых заказов) — шлёт в Telegram алерт, если ID
+    лота не определён или неоднозначен. Сверка старых заказов вызывает с notify=False,
+    чтобы не спамить.
     Возвращает True, если заказ новый.
     """
     db = getattr(v, "db", None)
     if not db:
         return False
 
-    lot_id, lot_title = resolve_order_lot(v, order.description)
+    match = resolve_order_lot(v, order.description)
+    lot_id, lot_title = match["lot_id"], match["title"]
     now = datetime.now()
     amount = order.amount or 1
     status = STATUS_NAMES.get(order.status, "Неизвестно")
@@ -111,9 +146,8 @@ def register_order(v: "Vertex", order) -> bool:
         logger.debug("TRACEBACK", exc_info=True)
         return False
 
-    if is_new and lot_id is None:
-        logger.warning("Заказ %s: не удалось определить ID лота по описанию %r.",
-                       order.id, order.description)
+    if is_new and (lot_id is None or match["ambiguous"]):
+        _notify_lot_unresolved(v, order, match, notify)
     return is_new
 
 

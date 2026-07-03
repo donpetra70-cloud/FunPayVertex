@@ -15,7 +15,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from FunPayAPI.common.enums import OrderStatuses
-from Utils.lot_matcher import resolve_lot
+from Utils.lot_matcher import resolve_lot, match_lot
 from Utils.db import Database
 from Utils import orders
 
@@ -62,6 +62,46 @@ def test_matcher():
     for desc, expected in cases:
         lot_id, _ = resolve_lot(desc, REGISTRY)
         check(f"{desc!r} -> {lot_id}", lot_id == expected)
+
+
+def test_tricky_descriptions():
+    """Реальные особенности FunPay: мусор-префикс, регион-суффикс, неоднозначность."""
+    print("\n=== Особенности описаний FunPay ===")
+
+    # 1. Мусор в начале описания ("Xbox, Apex Legends, ...") — префикс не мешает.
+    apex = [
+        (59116295, "🚀 Apex Legends – 1000 Coins ⚡ Мгновенная выдача | 100% рабочий ключ | Все регионы XBOX ⚡"),
+        (59117500, "🚀 Apex Legends – 11500 Coins ⚡ Мгновенная выдача | 100% рабочий ключ | Все регионы XBOX ⚡"),
+        (16070203, "🔥Моментальная выдача!🔥 Apex: 1000 Coins✅100% ВАЛИД✅🔑 ЛЮБОЙ РЕГИОН EA / ORIGIN 🔑🅰"),
+    ]
+    lid, _ = resolve_lot(
+        "Xbox, Apex Legends, 🚀 Apex Legends – 1000 Coins ⚡ Мгновенная выдача | 100% рабочий ключ | Все регионы XBOX ⚡, 1000 монет",
+        apex)
+    check("мусор-префикс: Apex 1000 XBOX -> 59116295 (не 11500, не EA)", lid == 59116295)
+
+    # 2. Регион-суффикс, полные названия в реестре — различаем верно.
+    roblox = [
+        (45451718, "2000 робуксов, Россия"),
+        (45451738, "2000 робуксов, Другие страны"),
+    ]
+    lid_ru, _ = resolve_lot("2000 робуксов, Россия", roblox)
+    lid_ot, _ = resolve_lot("2000 робуксов, Другие страны", roblox)
+    check("регион-суффикс: 'Россия' -> 45451718", lid_ru == 45451718)
+    check("регион-суффикс: 'Другие страны' -> 45451738", lid_ot == 45451738)
+
+    # 3. Неоднозначность: в реестре одинаковое базовое название без региона.
+    #    Матчер НЕ должен молча угадывать — помечает ambiguous.
+    base_only = [
+        (45451718, "2000 робуксов"),
+        (45451738, "2000 робуксов"),
+    ]
+    r = match_lot("2000 робуксов, Россия", base_only)
+    check("неоднозначность детектируется (ambiguous=True)", r["ambiguous"] is True)
+    check("неоднозначность: перечислены оба лота", set(r["tied_ids"]) == {45451718, 45451738})
+
+    # 4. Однозначный случай неоднозначным НЕ помечается.
+    r2 = match_lot("2000 робуксов, Россия", roblox)
+    check("однозначный случай: ambiguous=False", r2["ambiguous"] is False and r2["lot_id"] == 45451718)
 
 
 def test_db():
@@ -145,6 +185,7 @@ def test_integration():
 
 if __name__ == "__main__":
     test_matcher()
+    test_tricky_descriptions()
     test_db()
     test_integration()
     print("\n" + ("ВСЕ ТЕСТЫ ПРОЙДЕНЫ ✅" if not FAILS else f"ПРОВАЛЫ ({len(FAILS)}): {FAILS}"))

@@ -783,7 +783,7 @@ def write_order_to_sheet(v: Vertex, e: NewOrderEvent, *args):
     # Даже при недоступности таблицы заказ не потеряется — уйдёт при следующей синхронизации.
     if not getattr(v, "db", None):
         return
-    is_new = orders.register_order(v, e.order)
+    is_new = orders.register_order(v, e.order, notify=True)
     if is_new:
         logger.info(f"Заказ #{e.order.id} записан в БД.")
     Thread(target=orders.sync_pending_orders, args=(v,), daemon=True).start()
