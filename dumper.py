@@ -151,6 +151,9 @@ def dumping_loop(vertex: Vertex):
         except Exception as exc:
             logger.error("Dumping loop exception: %s", exc)
             logger.debug("TRACEBACK", exc_info=True)
+            # Пауза перед повтором: без неё при устойчивом сбое (например, 429 из get_user /
+            # get_subcategory_public_lots) цикл крутится вплотную и усиливает нагрузку на FunPay.
+            time.sleep(sleep_time)
 
 
 def dump(vertex: Vertex, lot_id: str, lots_table: list[FunPayAPI.types.LotShortcut]) -> tuple[bool, str]:

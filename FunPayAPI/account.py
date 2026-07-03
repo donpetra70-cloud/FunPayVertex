@@ -5,7 +5,7 @@ if TYPE_CHECKING:
 
 from requests_toolbelt import MultipartEncoder
 from bs4 import BeautifulSoup
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import requests
 import logging
 import random
@@ -23,6 +23,10 @@ from .common import exceptions, utils, enums
 
 
 logger = logging.getLogger("FunPayAPI.account")
+
+# FunPay ВСЕГДА показывает время по Москве (UTC+3). Даты заказов парсим в этом поясе,
+# чтобы «сегодня/вчера» и время не зависели от часов сервера (напр. сервер в Германии).
+FUNPAY_TZ = timezone(timedelta(hours=3))
 PRIVATE_CHAT_ID_RE = re.compile(r"users-\d+-\d+$")
 
 
@@ -96,13 +100,16 @@ class Account:
 
         self.session = requests.Session()
         retry_strategy = Retry(
-            total=6,              # Количество попыток
-            connect=6,            # Попытки при ошибке соединения (ConnectionError)
-            read=6,               # Попытки при ошибке чтения (ReadError)
-            redirect=6,           # Попытки при редиректе (HTTP 301, 302 и т. д.)
-            status=6,             
-            backoff_factor=1,  # Время ожидания: 0.5, 1, 2, 4, 8 сек
-            status_forcelist=[429, 443, 500, 502, 503, 504],  # Ошибки, при которых повторяем
+            total=3,              # Количество попыток
+            connect=3,            # Попытки при ошибке соединения (ConnectionError)
+            read=3,               # Попытки при ошибке чтения (ReadError)
+            redirect=3,           # Попытки при редиректе (HTTP 301, 302 и т. д.)
+            status=3,
+            backoff_factor=1,     # Ожидание между попытками: 0, 2, 4 сек
+            # 429 здесь НЕ повторяем: иначе urllib3 вслепую блокирует до ~60 сек и роняет
+            # RetryError. Ограничение частоты (429) обрабатываем вручную в method() с учётом
+            # заголовка Retry-After. 443 убран — это TCP-порт, а не HTTP-код.
+            status_forcelist=[500, 502, 503, 504],  # только временные серверные ошибки
             allowed_methods={"GET", "POST"}  # Методы, для которых делаем повтор
         )
         adapter = HTTPAdapter(max_retries=retry_strategy)
@@ -142,6 +149,8 @@ class Account:
             headers["user-agent"] = self.user_agent
         link = api_method if api_method.startswith("https://funpay.com") else "https://funpay.com/" + api_method
 
+        max_429_retries = 5
+        attempt_429 = 0
         while True:
             response = self.session.request(
                 method=request_method,
@@ -152,8 +161,19 @@ class Account:
                 proxies=self.proxy or {}
             )
             self.__update_cookies(response)
+            # 429 = FunPay просит снизить частоту запросов. Ждём (по возможности — столько,
+            # сколько указано в заголовке Retry-After), затем повторяем. Ограничено по числу
+            # попыток, чтобы не зациклиться и не «долбить» ограничивший нас сервер.
             if response.status_code == 429:
-                time.sleep(0.4)
+                attempt_429 += 1
+                if attempt_429 > max_429_retries:
+                    logger.warning("FunPay 429 (лимит запросов) не снят после %d ожиданий — прекращаю попытки.",
+                                   max_429_retries)
+                    raise exceptions.RequestFailedError(response)
+                wait = self.__retry_after_seconds(response, attempt_429)
+                logger.warning("FunPay 429 (лимит запросов): жду %d сек (попытка %d/%d).",
+                               wait, attempt_429, max_429_retries)
+                time.sleep(wait)
                 continue
             break
 
@@ -162,6 +182,27 @@ class Account:
         elif response.status_code != 200 and raise_not_200:
             raise exceptions.RequestFailedError(response)
         return response
+
+    @staticmethod
+    def __retry_after_seconds(response: requests.Response, attempt: int) -> int:
+        """
+        Сколько секунд ждать при ответе 429.
+
+        Сначала уважаем заголовок ``Retry-After`` (FunPay/Cloudflare может прислать точное
+        значение), ограничив его 60 сек. Если заголовка нет — экспоненциальный backoff
+        3, 6, 12, 24, 30 сек (с потолком 30).
+
+        :param response: ответ с кодом 429.
+        :param attempt: номер попытки (с 1).
+        :return: задержка в секундах.
+        """
+        header = response.headers.get("Retry-After")
+        if header:
+            try:
+                return max(1, min(int(float(header)), 60))
+            except (TypeError, ValueError):
+                pass
+        return min(3 * (2 ** (attempt - 1)), 30)
 
     def __update_cookies(self, response: requests.Response) -> None:
         """
@@ -1042,7 +1083,7 @@ class Account:
             buyer_id = int(buyer_div.get("data-href")[:-1].split("https://funpay.com/users/")[1])
             subcategory_name = div.find("div", {"class": "text-muted"}).text
 
-            now = datetime.now()
+            now = datetime.now(FUNPAY_TZ).replace(tzinfo=None)  # московское время (UTC+3), не время сервера
             order_date_text = div.find("div", {"class": "tc-date-time"}).text
             if "сегодня" in order_date_text:  # сегодня, ЧЧ:ММ
                 h, m = order_date_text.split(", ")[1].split(":")
