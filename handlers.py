@@ -806,8 +806,11 @@ def init_sheet(v: Vertex, *args):
         
 
     try:
+        from gspread.http_client import BackOffHTTPClient
         credentials = ServiceAccountCredentials.from_json_keyfile_dict(settings_json["sheets_credentials"])
-        client = gspread.authorize(credentials) # type: ignore
+        # BackOffHTTPClient сам повторяет запросы при 429 (лимит Google Sheets) с экспоненциальной
+        # задержкой — иначе всплеск синхронизации падает с "Quota exceeded ... Read requests per minute".
+        client = gspread.authorize(credentials, http_client=BackOffHTTPClient) # type: ignore
         spreadsheet = client.open_by_url(settings_json["sheets_url"])
         setattr(v, "spreadsheet", spreadsheet)
         logger.info("Connected to Google Sheets successfully.")

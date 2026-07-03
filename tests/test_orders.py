@@ -10,9 +10,16 @@
 import os
 import sys
 import tempfile
+from datetime import datetime, timedelta
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+
+# Windows-консоль по умолчанию cp1251 — кириллица/эмодзи в выводе иначе роняют print.
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
 
 from FunPayAPI.common.enums import OrderStatuses
 from Utils.lot_matcher import resolve_lot, match_lot
@@ -139,14 +146,15 @@ class FakeSpreadsheet:
 
 
 class FakeOrder:
-    def __init__(self, oid, desc, price, amount, buyer, status):
+    def __init__(self, oid, desc, price, amount, buyer, status, date=None):
         self.id, self.description, self.price = oid, desc, price
         self.amount, self.buyer_username, self.status = amount, buyer, status
+        self.date = date
 
 
 class FakeAccount:
     def __init__(self, sells): self._sells = sells
-    def get_sells(self): return None, list(self._sells)
+    def get_sells(self, start_from=None, **kwargs): return None, list(self._sells)
 
 
 class FakeVertex:
@@ -173,14 +181,28 @@ def test_integration():
     orders.register_status_change(v, o1c); orders.sync_pending_orders(v)
     check("статус обновлён в той же строке", len(rows()) == 1 and rows()[0][5] == "Закрыт")
 
-    o2 = FakeOrder("ORD2", "100 робуксов, Global", 2.67, 2, "B", OrderStatuses.PAID)
-    v.account = FakeAccount([o1, o2])
-    added = orders.reconcile_orders(v); orders.sync_pending_orders(v)
-    check("сверка добавила пропущенный заказ", added == 1 and len(rows()) == 2 and rows()[1][2] == 41404147)
+    # === Догон офлайн-заказов по ID (стоп на первом известном), без дат ===
+    # В БД уже есть ORD1 (известный). get_sells отдаёт (свежие->старые): 2 новых, затем известный
+    # ORD1, затем ещё более старый (не в БД). Догон добавляет новые и ОСТАНАВЛИВАЕТСЯ на ORD1.
+    o_new1 = FakeOrder("NEW1", "100 робуксов, Global", 2.67, 1, "X", OrderStatuses.PAID)
+    o_new2 = FakeOrder("NEW2", "660 UC, Пополнение по ID", 8.5, 1, "Y", OrderStatuses.PAID)
+    o_older = FakeOrder("OLDER1", "60 UC, Пополнение по ID", 3.0, 1, "Z", OrderStatuses.CLOSED)
+    v.account = FakeAccount([o_new1, o_new2, o1, o_older])   # o1 = ORD1 уже в БД -> граница
+    n_catch = orders.catch_up_missed_orders(v); orders.sync_pending_orders(v)
+    check("догон добавил 2 новых офлайн-заказа",
+          n_catch == 2 and db.order_exists("NEW1") and db.order_exists("NEW2"))
+    check("догон остановился на известном (старый не тронут)", not db.order_exists("OLDER1"))
+    check("догнанные заказы попали в таблицу",
+          any(r[0] == "NEW1" for r in rows()) and any(r[0] == "NEW2" for r in rows()))
 
-    orders.seed_from_sheet(v)
-    orders.reconcile_orders(v); orders.sync_pending_orders(v)
-    check("seed предотвращает дубли существующих", len(rows()) == 2)
+    # Повторный догон — 0 (первый же заказ уже известен).
+    check("догон идемпотентен (0 при повторе)", orders.catch_up_missed_orders(v) == 0)
+
+    # На пустой БД догон ничего не тянет (нет границы -> не тащим всю историю).
+    empty_db = fresh_db("vtx_test_catchup_empty.db")
+    empty_db.replace_lots([(lid, 1013, 0, t) for lid, t in REGISTRY])
+    ev = FakeVertex(empty_db, FakeSpreadsheet(), FakeAccount([o_new1, o_new2]))
+    check("догон на пустой БД ничего не добавляет", orders.catch_up_missed_orders(ev) == 0)
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ if TYPE_CHECKING:
 from FunPayAPI.common.enums import OrderStatuses
 import FunPayAPI.types
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import Utils.exceptions
 import itertools
 import psutil
@@ -23,6 +23,15 @@ ENTITY_RE = re.compile(r"\$photo=\d+|\$new|(\$sleep=(\d+\.\d+|\d+))")
 
 
 logger = logging.getLogger("handlers")
+
+# FunPay и покупатели — по московскому времени. Считаем «сейчас» в UTC+3, чтобы $time/$date
+# в сообщениях были верными независимо от часов сервера (напр. сервер в Германии).
+MOSCOW_TZ = timezone(timedelta(hours=3))
+
+
+def moscow_now() -> datetime:
+    """Текущее московское время (UTC+3) как naive datetime."""
+    return datetime.now(MOSCOW_TZ).replace(tzinfo=None)
 
 
 def count_products(path: str) -> int:
@@ -264,7 +273,7 @@ def format_msg_text(text: str, obj: FunPayAPI.types.Message | FunPayAPI.types.Ch
 
     :return: форматированый текст.
     """
-    date_obj = datetime.now()
+    date_obj = moscow_now()   # московское время для $time/$date в сообщениях покупателю
     month_name = get_month_name(date_obj.month)
     date = date_obj.strftime("%d.%m.%Y")
     str_date = f"{date_obj.day} {month_name}"
@@ -301,7 +310,7 @@ def format_order_text(text: str, order: FunPayAPI.types.OrderShortcut | FunPayAP
 
     :return: форматированый текст.
     """
-    date_obj = datetime.now()
+    date_obj = moscow_now()   # московское время для $time/$date в сообщениях покупателю
     month_name = get_month_name(date_obj.month)
     date = date_obj.strftime("%d.%m.%Y")
     str_date = f"{date_obj.day} {month_name}"
@@ -354,10 +363,21 @@ def shut_down():
         pass
 
 
+# Кэш валидированного листа по id(spreadsheet). get_worksheet(0) и чтение шапки — это
+# сетевые READ-запросы; раньше они выполнялись на КАЖДУЮ запись заказа и быстро упирались
+# в квоту Google Sheets ("Read requests per minute per user"). Объект таблицы живёт весь
+# сеанс, так что id() стабилен.
+_WORKSHEET_CACHE: dict = {}
+
+
 def get_worksheet(spreadsheet: Spreadsheet) -> Worksheet:
     if not spreadsheet:
         return None
-    
+
+    cached = _WORKSHEET_CACHE.get(id(spreadsheet))
+    if cached is not None:
+        return cached
+
     columns = [
         "ID Заказа",
         "Товар",
@@ -373,8 +393,9 @@ def get_worksheet(spreadsheet: Spreadsheet) -> Worksheet:
     first_row = worksheet.get("A1:H1")
 
     if first_row and first_row[0] == columns:
+        _WORKSHEET_CACHE[id(spreadsheet)] = worksheet
         return worksheet
-    
+
     worksheet.clear()
     worksheet.update(range_name="A1:H1", values=[columns])
 
@@ -437,7 +458,8 @@ def get_worksheet(spreadsheet: Spreadsheet) -> Worksheet:
 
     init_requests = [header_request, padding_request] + width_requests
     spreadsheet.batch_update({ "requests": init_requests })
-    
+
+    _WORKSHEET_CACHE[id(spreadsheet)] = worksheet
     return worksheet
 
 
@@ -662,17 +684,24 @@ def _color_row_by_status(worksheet: Worksheet, spreadsheet: Spreadsheet, row_ind
     }]})
 
 
-def upsert_order_row(spreadsheet: Spreadsheet, row: dict) -> None:
+def upsert_order_row(spreadsheet: Spreadsheet, row: dict, worksheet: Worksheet = None,
+                     col_ids: list = None) -> None:
     """
     Идемпотентно записывает заказ в таблицу:
     - если строки с таким ID заказа нет — добавляет новую (с ID лота и цветом по статусу);
     - если строка есть — обновляет статус и цвет (не трогая остальные ячейки).
+
+    worksheet/col_ids можно передать заранее (при пакетной синхронизации), чтобы не читать
+    лист и колонку A на КАЖДЫЙ заказ — иначе быстро упираемся в квоту Google Sheets.
+    При добавлении строки переданный col_ids дополняется, чтобы индексы оставались верными.
     """
     if not spreadsheet:
         return
-    worksheet = get_worksheet(spreadsheet)
+    if worksheet is None:
+        worksheet = get_worksheet(spreadsheet)
     order_id_str = str(row.get("order_id"))
-    col_ids = worksheet.col_values(1)
+    if col_ids is None:
+        col_ids = worksheet.col_values(1)
 
     try:
         row_index = col_ids.index(order_id_str) + 1
@@ -691,7 +720,8 @@ def upsert_order_row(spreadsheet: Spreadsheet, row: dict) -> None:
             row.get("order_time") or "",
         ]
         worksheet.append_row(row_values)
-        _color_row_by_status(worksheet, spreadsheet, len(col_ids) + 1, row.get("status"))
+        col_ids.append(order_id_str)  # держим локальный список актуальным для след. заказов пакета
+        _color_row_by_status(worksheet, spreadsheet, len(col_ids), row.get("status"))
     else:
         worksheet.update_cell(row_index, 6, row.get("status") or "")
         _color_row_by_status(worksheet, spreadsheet, row_index, row.get("status"))

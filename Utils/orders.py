@@ -15,8 +15,8 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import datetime
-from threading import Thread
+from datetime import datetime, timedelta
+from threading import Thread, Lock
 from typing import TYPE_CHECKING
 
 from FunPayAPI.common.enums import OrderStatuses
@@ -34,8 +34,9 @@ STATUS_NAMES = {
     OrderStatuses.CLOSED: "Закрыт",
 }
 
-SYNC_INTERVAL = 45          # сек: как часто выгружать несинхр. заказы в таблицу
-RECONCILE_INTERVAL = 600    # сек: как часто сверяться с FunPay (get_sells)
+SYNC_INTERVAL = 45              # сек: как часто выгружать несинхр. заказы в таблицу
+LOT_REGISTRY_INTERVAL = 600     # сек: как часто обновлять реестр лотов
+CATCHUP_MAX_PAGES = 10          # предохранитель пагинации догона (10 стр. ≈ до 1000 заказов)
 
 
 # --------------------------------------------------------------- реестр лотов
@@ -123,7 +124,9 @@ def register_order(v: "Vertex", order, notify: bool = False) -> bool:
 
     match = resolve_order_lot(v, order.description)
     lot_id, lot_title = match["lot_id"], match["title"]
-    now = datetime.now()
+    # Берём РЕАЛЬНУЮ дату заказа из FunPay (order.date), а не время обработки — иначе у заказов
+    # из сверки в таблице стоит сегодняшняя дата вместо настоящей.
+    order_dt = getattr(order, "date", None) or datetime.now()
     amount = order.amount or 1
     status = STATUS_NAMES.get(order.status, "Неизвестно")
 
@@ -138,8 +141,8 @@ def register_order(v: "Vertex", order, notify: bool = False) -> bool:
             total_price=order.price,
             status=status,
             buyer=order.buyer_username,
-            order_date=now.strftime("%d.%m.%Y"),
-            order_time=now.strftime("%H:%M"),
+            order_date=order_dt.strftime("%d.%m.%Y"),
+            order_time=order_dt.strftime("%H:%M"),
         )
     except Exception as exc:
         logger.error("Не удалось записать заказ %s в БД: %r", order.id, exc)
@@ -168,6 +171,9 @@ def register_status_change(v: "Vertex", order) -> None:
 
 
 # ------------------------------------------------ синхронизация с Google Sheets
+_SYNC_LOCK = Lock()   # чтобы две выгрузки не шли параллельно и не дублировали строки в таблице
+
+
 def sync_pending_orders(v: "Vertex") -> int:
     """Выгружает несинхронизированные заказы из БД в Google Sheets. Возвращает кол-во выгруженных."""
     db = getattr(v, "db", None)
@@ -175,83 +181,101 @@ def sync_pending_orders(v: "Vertex") -> int:
     if not db or not spreadsheet:
         return 0
 
-    synced = 0
-    try:
-        pending = db.get_unsynced_orders()
-    except Exception as exc:
-        logger.error("Не удалось получить несинхр. заказы: %r", exc)
+    # Параллельные вызовы (событие нового заказа + фоновый цикл) без блокировки читают один и тот
+    # же список несинхр. заказов и дописывают их в таблицу ДВАЖДЫ — дубли строк. Если синхронизация
+    # уже идёт, выходим: оставшиеся заказы уйдут при следующем проходе.
+    if not _SYNC_LOCK.acquire(blocking=False):
         return 0
-
-    for row in pending:
+    try:
         try:
-            vertex_tools.upsert_order_row(spreadsheet, dict(row))
-            db.mark_synced(row["order_id"])
-            synced += 1
+            pending = db.get_unsynced_orders()
         except Exception as exc:
-            logger.error("Ошибка синхронизации заказа %s в таблицу: %r", row["order_id"], exc)
-            logger.debug("TRACEBACK", exc_info=True)
-            # оставляем synced=0 -> попробуем снова в следующий раз
-    if synced:
-        logger.info("Синхронизировано заказов в таблицу: %d.", synced)
-    return synced
+            logger.error("Не удалось получить несинхр. заказы: %r", exc)
+            return 0
+        if not pending:
+            return 0
 
-
-# ----------------------------------------------------------- сверка с FunPay
-def seed_from_sheet(v: "Vertex") -> int:
-    """
-    Первичное заполнение: помечает уже присутствующие в таблице заказы как
-    синхронизированные, чтобы сверка не дублировала их.
-    """
-    db = getattr(v, "db", None)
-    spreadsheet = getattr(v, "spreadsheet", None)
-    if not db or not spreadsheet:
-        return 0
-    try:
-        existing_ids = vertex_tools.get_sheet_order_ids(spreadsheet)
-    except Exception as exc:
-        logger.error("Не удалось прочитать ID заказов из таблицы: %r", exc)
-        return 0
-
-    seeded = 0
-    for oid in existing_ids:
+        # Читаем лист и колонку A ОДИН раз на весь пакет (а не на каждый заказ) — иначе
+        # выгрузка бэклога упирается в квоту Google Sheets по чтениям в минуту.
         try:
-            if not db.order_exists(oid):
-                db.insert_order(order_id=oid, status="Оплачен")
-                db.mark_synced(oid)  # уже в таблице
-                seeded += 1
-        except Exception:
-            continue
-    if seeded:
-        logger.info("В БД засеяно %d уже существующих в таблице заказов.", seeded)
-    return seeded
+            worksheet = vertex_tools.get_worksheet(spreadsheet)
+            col_ids = worksheet.col_values(1) if worksheet else None
+        except Exception as exc:
+            logger.error("Не удалось прочитать таблицу для синхронизации: %r", exc)
+            logger.debug("TRACEBACK", exc_info=True)
+            return 0
+
+        synced = 0
+        for row in pending:
+            try:
+                vertex_tools.upsert_order_row(spreadsheet, dict(row), worksheet=worksheet, col_ids=col_ids)
+                db.mark_synced(row["order_id"])
+                synced += 1
+            except Exception as exc:
+                logger.error("Ошибка синхронизации заказа %s в таблицу: %r", row["order_id"], exc)
+                logger.debug("TRACEBACK", exc_info=True)
+                # оставляем synced=0 -> попробуем снова в следующий раз
+        if synced:
+            logger.info("Синхронизировано заказов в таблицу: %d.", synced)
+        return synced
+    finally:
+        _SYNC_LOCK.release()
 
 
-def reconcile_orders(v: "Vertex") -> int:
+# ------------------------------------------------ догон заказов после офлайна
+def catch_up_missed_orders(v: "Vertex") -> int:
     """
-    Сверяется с FunPay: тянет последние заказы через get_sells и дописывает те,
-    которых нет в БД (заказы, пропущенные во время сбоя FunPay или простоя бота).
+    Догоняет заказы, пропущенные пока бот был офлайн (сбой FunPay, перезапуск, падение).
+
+    Тянет заказы через get_sells (от свежих к старым, с пагинацией) и дописывает те, которых
+    нет в БД, ПОКА не встретит первый УЖЕ ИЗВЕСТНЫЙ заказ (order_exists) — это граница «докуда
+    мы дошли в прошлый раз». Всё, что новее границы, — пропущенные за офлайн заказы; на границе
+    останавливаемся. Никаких дат (они у FunPay/сервера ненадёжны), только ID заказов.
+
+    Если БД пуста — догонять не от чего (нет границы), иначе утащили бы всю историю; в этом
+    случае просто выходим (чистый старт: учёт пойдёт с новых заказов).
+    Возвращает число дописанных заказов.
     """
     db = getattr(v, "db", None)
-    if not db or not getattr(v, "account", None):
+    account = getattr(v, "account", None)
+    if not db or not account:
         return 0
     try:
-        _, orders = v.account.get_sells()
-    except Exception as exc:
-        logger.error("Сверка заказов: не удалось получить список продаж: %r", exc)
+        if db.orders_count() == 0:
+            logger.info("Догон: БД пуста — границы нет, историю не тяну (учёт с новых заказов).")
+            return 0
+    except Exception:
         logger.debug("TRACEBACK", exc_info=True)
         return 0
 
     added = 0
-    for order in orders:
+    start_from = None
+    reached_known = False
+    for _ in range(CATCHUP_MAX_PAGES):
         try:
+            next_from, page = account.get_sells(start_from=start_from)
+        except Exception as exc:
+            logger.error("Догон заказов: не удалось получить список продаж: %r", exc)
+            logger.debug("TRACEBACK", exc_info=True)
+            break
+
+        for order in page:
             if db.order_exists(order.id):
+                reached_known = True
+                logger.info("Догон: дошёл до известного заказа %s — останавливаюсь.", order.id)
+                break  # дальше только уже учтённые заказы
+            try:
+                if register_order(v, order):
+                    added += 1
+            except Exception:
+                logger.debug("TRACEBACK", exc_info=True)
                 continue
-            if register_order(v, order):
-                added += 1
-        except Exception:
-            continue
-    if added:
-        logger.info("Сверка: добавлено пропущенных заказов: %d.", added)
+
+        if reached_known or not next_from:
+            break
+        start_from = next_from
+
+    logger.info("Догон: добавлено пропущенных за офлайн заказов: %d.", added)
     return added
 
 
@@ -266,24 +290,38 @@ def sync_loop(v: "Vertex") -> None:
             logger.debug("TRACEBACK", exc_info=True)
 
 
-def reconcile_loop(v: "Vertex") -> None:
-    logger.info("Цикл сверки заказов с FunPay запущен.")
+def lot_registry_loop(v: "Vertex") -> None:
+    """
+    Периодически обновляет реестр лотов (для сопоставления заказ -> ID лота), чтобы подхватывать
+    новые лоты. Историю заказов не сверяем.
+    """
+    logger.info("Цикл обновления реестра лотов запущен.")
     while True:
-        time.sleep(RECONCILE_INTERVAL)
+        time.sleep(LOT_REGISTRY_INTERVAL)
         try:
-            refresh_lot_registry(v)   # подхватываем новые лоты в реестр
-            reconcile_orders(v)
-            sync_pending_orders(v)
+            refresh_lot_registry(v)
         except Exception:
             logger.debug("TRACEBACK", exc_info=True)
 
 
+def _startup_catchup(v: "Vertex") -> None:
+    """Догон при старте (в отдельном потоке, чтобы не задерживать старт прослушки событий)."""
+    try:
+        catch_up_missed_orders(v)
+        sync_pending_orders(v)   # выгрузить и догнанные, и любые оставшиеся несинхр. заказы
+    except Exception:
+        logger.debug("TRACEBACK", exc_info=True)
+
+
 def start_order_sync(v: "Vertex") -> None:
-    """Запускает фоновые циклы синхронизации и сверки (вызывается один раз после старта)."""
+    """
+    Учёт заказов: новые заказы пишутся по событиям (NewOrderEvent), а при старте догоняются
+    заказы, пропущенные пока бот был офлайн — по ID, до первого уже известного заказа
+    (см. catch_up_missed_orders). Историю целиком не тянем; на пустой БД догон не работает.
+    """
     if not getattr(v, "db", None):
         return
-    refresh_lot_registry(v)
-    seed_from_sheet(v)
-    sync_pending_orders(v)
+    refresh_lot_registry(v)          # реестр лотов для сопоставления заказ -> ID лота
+    Thread(target=_startup_catchup, args=(v,), daemon=True).start()  # догон офлайн-заказов
     Thread(target=sync_loop, args=(v,), daemon=True).start()
-    Thread(target=reconcile_loop, args=(v,), daemon=True).start()
+    Thread(target=lot_registry_loop, args=(v,), daemon=True).start()
