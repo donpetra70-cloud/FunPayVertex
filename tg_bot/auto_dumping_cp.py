@@ -61,8 +61,6 @@ def init_auto_dumping_cp(vtx: Vertex, *args):
 
         product_price = product_price_raw or "❌"
         markup = markup_raw or "❌"
-        fake_price = ("✅" if vtx.ADUMP_CFG.getboolean(lot_id, "fakePrice") else "❌") if ("fakePrice" in vtx.ADUMP_CFG[lot_id]) else "❌"
-        real_price = vtx.ADUMP_CFG.get(lot_id, "realPrice") if ("realPrice" in vtx.ADUMP_CFG[lot_id]) else "❌"
         
         return {
             "text": _(
@@ -80,8 +78,6 @@ def init_auto_dumping_cp(vtx: Vertex, *args):
                 product_price,
                 markup,
                 static,
-                fake_price,
-                real_price,
             ),
             "reply_markup": kb.dumping_lot_panel(vtx, lot_id, int(lot_fields.fields['node_id'])),
         }
@@ -107,8 +103,6 @@ def init_auto_dumping_cp(vtx: Vertex, *args):
         vtx.ADUMP_CFG.set(lot_id, "product_price", "")
         vtx.ADUMP_CFG.set(lot_id, "markup", "")
         vtx.ADUMP_CFG.set(lot_id, "static", "0")
-        vtx.ADUMP_CFG.set(lot_id, "fakePrice", "0")
-        vtx.ADUMP_CFG.set(lot_id, "realPrice", "")
 
         vtx.save_config(vtx.ADUMP_CFG, "configs/auto_dumping.cfg")
         logger.info(_("adump_linked", lot_id))
@@ -745,9 +739,7 @@ def init_auto_dumping_cp(vtx: Vertex, *args):
     tg.cbq_handler(act_edit_category_markup, lambda c: c.data.startswith(f"{CBT.ADUMP_EDIT_CATEGORY_MARKUP}:"))
     tg.msg_handler(edit_category_markup, func=lambda m: tg.check_state(m.chat.id, m.from_user.id, CBT.ADUMP_EDIT_CATEGORY_MARKUP))
     
-    tg.cbq_handler(toggle_fake_price, lambda c: c.data.startswith(f"{CBT.ADUMP_TOGGLE_FAKE_PRICE}:"))
-    tg.cbq_handler(act_edit_real_price, lambda c: c.data.startswith(f"{CBT.ADUMP_EDIT_LOT_REAL_PRICE}:"))
-    tg.msg_handler(edit_real_price, func=lambda m: tg.check_state(m.chat.id, m.from_user.id, CBT.ADUMP_EDIT_LOT_REAL_PRICE))
+    # Fake Price удалён — хэндлеры fake/real price не регистрируются
 
 
 BIND_TO_PRE_INIT = [init_auto_dumping_cp]

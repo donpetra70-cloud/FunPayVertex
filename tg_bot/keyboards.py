@@ -694,10 +694,7 @@ def dumping_lot_panel(vtx: Vertex, lot_id: str, subcat_id: int) -> K:
         return ('🟢' if vtx.ADUMP_CFG.getboolean(lot_id, s) else '🔴') if s in vtx.ADUMP_CFG[lot_id] else '🔴'
     
     return K()\
-        .row(
-            B(_("gs_auto_dumping", l("enabled")), None, f"{CBT.EDIT_AUTO_DUMPING_LOT_STATUS}:{lot_id}"),
-            B(_("gs_toggle_fake_price", l("fakePrice")), None, f"{CBT.ADUMP_TOGGLE_FAKE_PRICE}:{lot_id}")
-        )\
+        .add(B(_("gs_auto_dumping", l("enabled")), None, f"{CBT.EDIT_AUTO_DUMPING_LOT_STATUS}:{lot_id}"))\
         .add(B(l("static") + " Статичная цена", None, f"{CBT.ADUMP_TOGGLE_STATIC}:{lot_id}"))\
         .row(
             B(_("btn_toggle_only_online", l("only_online")), None, f"{CBT.EDIT_AUTO_DUMPING_ONLY_ONLINE}:{lot_id}"),
@@ -714,9 +711,6 @@ def dumping_lot_panel(vtx: Vertex, lot_id: str, subcat_id: int) -> K:
         .row(
             B("✏️ Закупочная цена", None, f"{CBT.ADUMP_EDIT_LOT_PRODUCT_PRICE}:{lot_id}"),
             B("✏️ Наценка", None, f"{CBT.ADUMP_EDIT_LOT_MARKUP}:{lot_id}")
-        )\
-        .row(
-            B("✏️ Реальная цена", None, f"{CBT.ADUMP_EDIT_LOT_REAL_PRICE}:{lot_id}"),
         )\
         .add(B(_("gl_delete"), None, f"{CBT.DELETE_AUTO_DUMPING_LOT}:{lot_id}"))\
         .add(B(_("gl_back"), None, f"{CBT.ADUMP_LOTS_LIST}:0:{subcat_id}"))

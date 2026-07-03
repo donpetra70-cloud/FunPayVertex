@@ -27,7 +27,6 @@ def SETTINGS_SECTIONS_2() -> K:
         .add(B(_("mm_configs"), callback_data="config_loader")) \
         .add(B(_("mm_auto_dumping"), callback_data=f"{CBT.CATEGORY}:adp")) \
         .add(B("🎫 Активатор кодов", callback_data="aca")) \
-        .add(B("💎 Fragment API", callback_data="fg")) \
         .add(B("📂 Пачки лотов", callback_data="lmt.groups_list:0")) \
         .add(B("👥 Синхронизация чатов", callback_data="chat_sync:0")) \
         .add(B(_("gl_back"), callback_data=CBT.MAIN))

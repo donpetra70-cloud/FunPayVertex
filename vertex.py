@@ -5,7 +5,7 @@ if TYPE_CHECKING:
     from configparser import ConfigParser
 
 from tg_bot import auto_response_cp, config_loader_cp, auto_delivery_cp, templates_cp, file_uploader, auto_dumping_cp, codes_activator_cp, advanced_greetings_cp, \
-    fragment_api_cp, lots_mass_toogle, chat_sync_plugin
+    lots_mass_toogle, chat_sync_plugin
 from types import ModuleType
 from uuid import UUID
 import configparser
@@ -19,7 +19,6 @@ import sys
 import re
 import random
 
-from bybit_api import BybitAPI
 import FunPayAPI
 import handlers
 from locales.localizer import Localizer
@@ -155,8 +154,6 @@ class Vertex(object):
         self.ADUMP_CFG = auto_dumping_config
         self.AGR_CFG = advanced_greetings_config
         
-        self.bybit = BybitAPI()
-
         # Прокси
         self.proxy = {}
         if self.MAIN_CFG["Proxy"].getboolean("enable"):
@@ -563,56 +560,6 @@ class Vertex(object):
             sleep_time = 60 if not result else 3600
 
 
-    def compare_rates_loop(self):
-        """
-        Запускает бесконечный цикл сравнения курсов валют.
-        """
-        while True:
-            try:
-                if self.account.currency != "RUB":
-                    time.sleep(60 * 5)
-                    continue
-                
-                try:
-                    rate = self.MAIN_CFG['FunPay'].get("rate")
-                except:
-                    pass
-                else:
-                    bybit_rate = self.bybit.get_rate()
-                    if rate and bybit_rate and bybit_rate >= float(rate):
-                        self.MAIN_CFG['FunPay']['rate'] = str(bybit_rate * 1.01)
-                        self.save_config(self.MAIN_CFG, "configs/_main.cfg")
-                        
-                        for lot_id in self.ADUMP_CFG.sections():
-                            enabled = self.ADUMP_CFG.getint(lot_id, "enabled")
-                            static = self.ADUMP_CFG.getint(lot_id, "static")
-                            if not enabled or not static:
-                                continue
-                            
-                            product_price_raw = self.ADUMP_CFG.get(lot_id, "product_price")
-                            markup_raw = self.ADUMP_CFG.get(lot_id, "markup")
-                            if not product_price_raw or not markup_raw:
-                                continue
-                            
-                            try:
-                                lot_fields = self.account.get_lot_fields(int(lot_id))
-                                markup = 1 + (float(markup_raw) / 100)
-                                new_price = round(float(product_price_raw) * markup * rate * 1.03, 3)
-                                if lot_fields.price != new_price:
-                                    lot_fields.price = new_price
-                                    self.account.save_lot(lot_fields)
-                                
-                            except Exception as e:
-                                print(e)
-                                continue
-                
-                time.sleep(60 * 30)
-                
-            except:
-                logger.error(_("crd_compare_rates_unexpected_err"))
-                logger.debug("TRACEBACK", exc_info=True)
-
-
     # Управление процессом
     def init(self):
         """
@@ -626,9 +573,9 @@ class Vertex(object):
 
         if self.MAIN_CFG["Telegram"].getboolean("enabled"):
             self.__init_telegram()
-            for module in [auto_response_cp, auto_delivery_cp, config_loader_cp, templates_cp, 
+            for module in [auto_response_cp, auto_delivery_cp, config_loader_cp, templates_cp,
                            file_uploader, auto_dumping_cp, codes_activator_cp, advanced_greetings_cp,
-                           fragment_api_cp, lots_mass_toogle, chat_sync_plugin]:
+                           lots_mass_toogle, chat_sync_plugin]:
                 self.add_handlers_from_plugin(module)
                 pass
 
@@ -655,7 +602,6 @@ class Vertex(object):
 
         Thread(target=self.lots_raise_loop, daemon=True).start()
         Thread(target=self.update_session_loop, daemon=True).start()
-        Thread(target=self.compare_rates_loop, daemon=True).start()
         
         self.process_events()
 

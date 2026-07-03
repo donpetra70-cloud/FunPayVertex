@@ -3,7 +3,6 @@ import math
 import re
 from threading import Thread
 import multiprocessing as mp
-import subprocess
 import time
 
 from bs4 import BeautifulSoup
@@ -119,10 +118,6 @@ def dumping_loop(vertex: Vertex):
                         logger.info(f"{Fore.BLUE}All lots in subcategory are static.{Style.RESET_ALL}")
                         continue
                     
-                    if all(vertex.ADUMP_CFG.getboolean(str(lot_id), "fakePrice") for lot_id in lots_in_subcategory):
-                        logger.info(f"{Fore.BLUE}All lots in subcategory are price faked.{Style.RESET_ALL}")
-                        continue
-                    
                     lots_table = vertex.account.get_subcategory_public_lots(subcategory.type, subcategory.id)
                     lots_table = sorted(lots_table, key=lambda x: x.price)
                     
@@ -142,10 +137,6 @@ def dumping_loop(vertex: Vertex):
                             logger.info(f"{Fore.BLUE}Lot is static.{Style.RESET_ALL}")
                             continue
                         
-                        if vertex.ADUMP_CFG.getboolean(lot_id, "fakePrice"):
-                            logger.info(f"{Fore.BLUE}Lot is price faked.{Style.RESET_ALL}")
-                            continue
-
                         dumped, note = dump(vertex, lot_id, lots_table)
                         if dumped is True:
                             logger.info(f"{Fore.GREEN}Dumped: {Fore.YELLOW}{note}{Fore.GREEN}.{Style.RESET_ALL}")
@@ -275,33 +266,6 @@ def dump(vertex: Vertex, lot_id: str, lots_table: list[FunPayAPI.types.LotShortc
         return False, f"Unknown error: {exc.__class__.__name__}"
 
 
-def startup_fake_price_processes(vertex: Vertex) -> None:
-    processes = []
-    
-    vertex.update_lots_and_categories()
-    auto_dumping_lots = vertex.ADUMP_CFG.sections()
-    for subcategory, lots in vertex.tg_profile.get_sorted_lots(2).items():
-        lots_in_subcategory = list(filter(lambda x: str(x) in auto_dumping_lots, lots))
-        if not lots_in_subcategory:
-            continue
-        
-        if any(vertex.ADUMP_CFG.getboolean(str(lot_id), "fakePrice") for lot_id in lots_in_subcategory):
-            if os.path.exists(".venv"):
-                python_command = ".venv/bin/python3.11" if sys.platform == "linux" else ".venv/Scripts/python.exe"
-            else:
-                python_command = "python3.11" if sys.platform == "linux" else "python"
-                
-            print(subcategory.name)
-            p = mp.Process(
-                target=subprocess.run,
-                args=([python_command, "./fake_price.py", str(subcategory.id), str(subcategory.type.value)],),
-            )
-            p.start()
-    
-    for p in processes:
-        p.join()
-
-
 if __name__ == "__main__":
     mp.freeze_support()
     
@@ -332,7 +296,6 @@ if __name__ == "__main__":
         vertex._Vertex__update_profile()
             
         Thread(target=vertex.update_session_loop, daemon=True).start()
-        Thread(target=startup_fake_price_processes, args=(vertex,), daemon=True).start()
         dumping_loop(vertex)
         
     except KeyboardInterrupt:

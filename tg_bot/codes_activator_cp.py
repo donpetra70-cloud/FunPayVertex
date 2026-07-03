@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any, NoReturn
 
 from cachetools import TTLCache
 
-from bybit_api import BybitAPI
 from tg_bot.utils import NotificationTypes, add_navigation_buttons
 if TYPE_CHECKING:
     from vertex import Vertex
@@ -630,7 +629,7 @@ def update_lots(vertex: Vertex) -> None:
         withdraw_comission = 3 if account_currency == "RUB" else 6
         rub_usd_rate = 1.0
         if account_currency == "RUB":
-            bybit_api: BybitAPI | None = getattr(vertex, "bybit_api", None)
+            bybit_api = getattr(vertex, "bybit_api", None)
             if bybit_api:
                 rub_usd_rate = bybit_api.get_rate() or 1.0
             
@@ -701,9 +700,6 @@ def init_codes_activator_cp(vtx: Vertex, *args) -> None:
     PROFILE_LOTS_CBT = f"{MAIN_CBT}.profile_lots:"
     SELECT_LOT_CBT = f"{MAIN_CBT}.select_lot:"
     TOGGLE_ADUMP_CBT = f"{MAIN_CBT}.toggle_adump:"
-    
-    if not hasattr(vtx, "bybit_api"):
-        setattr(vtx, "bybit_api", BybitAPI())
     
     Thread(target=lot_updater_loop, args=(vtx,), daemon=True).start()
     
