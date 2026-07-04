@@ -711,6 +711,7 @@ def dumping_lot_panel(vtx: Vertex, lot_id: str, subcat_id: int) -> K:
             B("✏️ Закупочная цена", None, f"{CBT.ADUMP_EDIT_LOT_PRODUCT_PRICE}:{lot_id}"),
             B("✏️ Наценка", None, f"{CBT.ADUMP_EDIT_LOT_MARKUP}:{lot_id}")
         )\
+        .add(B("🛒 Магазин / Ресток", None, f"{CBT.SHOP_LOT}:{lot_id}"))\
         .add(B(_("gl_delete"), None, f"{CBT.DELETE_AUTO_DUMPING_LOT}:{lot_id}"))\
         .add(B(_("gl_back"), None, f"{CBT.ADUMP_LOTS_LIST}:0:{subcat_id}"))
         

@@ -5,7 +5,7 @@ if TYPE_CHECKING:
     from configparser import ConfigParser
 
 from tg_bot import auto_response_cp, config_loader_cp, auto_delivery_cp, templates_cp, file_uploader, auto_dumping_cp, codes_activator_cp, advanced_greetings_cp, \
-    lots_mass_toogle, chat_sync_plugin
+    lots_mass_toogle, chat_sync_plugin, shop_cp
 from types import ModuleType
 from uuid import UUID
 import configparser
@@ -604,7 +604,7 @@ class Vertex(object):
             self.__init_telegram()
             for module in [auto_response_cp, auto_delivery_cp, config_loader_cp, templates_cp,
                            file_uploader, auto_dumping_cp, codes_activator_cp, advanced_greetings_cp,
-                           lots_mass_toogle, chat_sync_plugin]:
+                           lots_mass_toogle, chat_sync_plugin, shop_cp]:
                 self.add_handlers_from_plugin(module)
                 pass
 

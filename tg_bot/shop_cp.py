@@ -1,0 +1,247 @@
+"""
+Панель «Магазин / Ресток» лота (Фаза 3). Плагин ПУ: привязка FunPay-лота к позиции магазина
+(shop_restock.position_id) + настройки авто-рестока (MIN_STOCK / BUY_RESTOCK / units_per_sale) +
+тумблер авто-рестока. Открывается из панели демпера (кнопка «🛒 Магазин / Ресток»).
+
+Часть B (синк цены) использует привязку сразу. Часть A (авто-докупка) — следующий инкремент.
+Здесь НЕТ покупок и записи в FunPay: только чтение позиции (get_position) для проверки/показа и
+запись настроек в БД (shop_restock).
+
+Чистая логика (bind_position / set_restock_int / format_shop_panel_text / shop_panel_kb) вынесена на
+уровень модуля и покрыта тестами (tests/test_shop.py); init_shop_cp только связывает её с коллбэками.
+"""
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING
+
+from telebot.types import Message, CallbackQuery, InlineKeyboardMarkup as K, InlineKeyboardButton as B
+
+if TYPE_CHECKING:
+    from vertex import Vertex
+from tg_bot import CBT
+
+logger = logging.getLogger("TGBot")
+
+# Внутренние callback-префиксы панели магазина (вход — CBT.SHOP_LOT из панели демпера).
+_BIND = "shop.bind"
+_SEARCH = "shop.search"
+_PICK = "shop.pick"
+_UNBIND = "shop.unbind"
+_TOGGLE = "shop.toggle"
+_EMIN = "shop.emin"
+_EBUY = "shop.ebuy"
+_EUNITS = "shop.eunits"
+
+
+# =============================== чистая логика ===============================
+def parse_int(s, minv=None):
+    try:
+        n = int(str(s).strip())
+    except (ValueError, TypeError):
+        return None
+    if minv is not None and n < minv:
+        return None
+    return n
+
+
+def bind_position(v, lot_id, position_id_raw) -> tuple[bool, str]:
+    """Проверяет position_id через магазин (защита от опечатки -> покупки чужого товара) и сохраняет
+    привязку. Требует включённого магазина. -> (ok, текст для пользователя, HTML)."""
+    shop = getattr(v, "shop", None)
+    if shop is None:
+        return False, "❌ Магазин выключен. Включите <b>[Shop]</b> и задайте токен, затем привяжите позицию."
+    pid = parse_int(position_id_raw, minv=1)
+    if pid is None:
+        return False, "❌ Нужен ID позиции — целое число больше 0."
+    try:
+        pos = shop.get_position(pid)
+    except Exception as e:
+        return False, f"❌ Позиция {pid} не найдена в магазине: {e}"
+    v.db.set_shop_restock(lot_id, position_id=pid)
+    return True, (f"✅ Лот привязан к позиции <code>{pid}</code>:\n"
+                  f"<b>{pos.get('name')}</b> · закупка <b>{pos.get('price')}</b> · "
+                  f"в наличии <b>{pos.get('products_available')}</b>")
+
+
+def set_restock_int(v, lot_id, field, raw) -> tuple[bool, str]:
+    """Устанавливает целочисленное поле рестока. field: min_stock / buy_restock / units_per_sale."""
+    minv = 1 if field == "units_per_sale" else 0
+    n = parse_int(raw, minv=minv)
+    if n is None:
+        return False, f"❌ Нужно целое число ≥ {minv}."
+    v.db.set_shop_restock(lot_id, **{field: n})
+    return True, "✅ Сохранено."
+
+
+def format_shop_panel_text(v, lot_id) -> str:
+    row = v.db.get_shop_restock(lot_id)
+    pid = row["position_id"] if row else None
+    restock_on = bool(row and row["restock_enabled"])
+    min_stock = (row["min_stock"] if row else 0) or 0
+    buy = (row["buy_restock"] if row else 0) or 0
+    units = (row["units_per_sale"] if row else 1) or 1
+
+    lines = [f"🛒 <b>Магазин / Ресток — лот <code>{lot_id}</code></b>", ""]
+    if pid is None:
+        lines.append("Позиция магазина: <b>не привязана</b>")
+    else:
+        lines.append(f"Позиция магазина: <code>{pid}</code>")
+        shop = getattr(v, "shop", None)
+        if shop is not None:
+            try:
+                pos = shop.get_position(pid)
+                lines.append(f"<b>{pos.get('name')}</b> · закупка <b>{pos.get('price')}</b> · "
+                             f"в наличии <b>{pos.get('products_available')}</b>")
+            except Exception:
+                lines.append("<i>(не удалось получить данные позиции из магазина)</i>")
+    lines += [
+        "",
+        f"Авто-ресток: <b>{'✅ вкл' if restock_on else '❌ выкл'}</b>",
+        f"Докупать, когда на FunPay меньше: <b>{min_stock}</b>",
+        f"Докупать за раз: <b>{buy}</b>",
+        f"Штук магазина за 1 продажу: <b>{units}</b>",
+    ]
+    if getattr(v, "shop", None) is None:
+        lines += ["", "⚠️ Магазин выключен ([Shop].enabled=0) — синк цены и ресток не работают."]
+    elif restock_on and buy < 1:
+        lines += ["", "⚠️ Ресток включён, но «докупать за раз» = 0 — ничего не купится."]
+    return "\n".join(lines)
+
+
+def shop_panel_kb(v, lot_id) -> K:
+    row = v.db.get_shop_restock(lot_id)
+    bound = bool(row and row["position_id"] is not None)
+    restock_on = bool(row and row["restock_enabled"])
+    kb = K()
+    kb.row(B("🔗 Привязать по ID", callback_data=f"{_BIND}:{lot_id}"),
+           B("🔎 Поиск по названию", callback_data=f"{_SEARCH}:{lot_id}"))
+    if bound:
+        kb.add(B(f"♻️ Авто-ресток: {'✅ вкл' if restock_on else '❌ выкл'}", callback_data=f"{_TOGGLE}:{lot_id}"))
+        kb.row(B("✏️ Порог остатка", callback_data=f"{_EMIN}:{lot_id}"),
+               B("✏️ Докупать", callback_data=f"{_EBUY}:{lot_id}"))
+        kb.add(B("✏️ Штук за продажу", callback_data=f"{_EUNITS}:{lot_id}"))
+        kb.add(B("🗑 Отвязать", callback_data=f"{_UNBIND}:{lot_id}"))
+    kb.add(B("◀️ К лоту", callback_data=f"{CBT.EDIT_ADUMP_LOT}:{lot_id}"))
+    return kb
+
+
+# ============================= плагин (коллбэки) =============================
+def init_shop_cp(vtx: "Vertex", *args):
+    tg = vtx.telegram
+    bot = tg.bot
+
+    def _render(chat_id, message_id, lot_id):
+        bot.edit_message_text(format_shop_panel_text(vtx, lot_id), chat_id, message_id,
+                              reply_markup=shop_panel_kb(vtx, lot_id))
+
+    def _send_panel(chat_id, lot_id):
+        bot.send_message(chat_id, format_shop_panel_text(vtx, lot_id), reply_markup=shop_panel_kb(vtx, lot_id))
+
+    def _lot_from_state(m):
+        st = tg.get_state(m.chat.id, m.from_user.id)
+        return (st or {}).get("data", {}).get("lot_id")
+
+    def open_shop_lot(c: CallbackQuery):
+        tg.clear_state(c.message.chat.id, c.from_user.id)
+        lot_id = c.data.split(":")[1]
+        _render(c.message.chat.id, c.message.id, lot_id)
+        bot.answer_callback_query(c.id)
+
+    def toggle(c: CallbackQuery):
+        lot_id = c.data.split(":")[1]
+        row = vtx.db.get_shop_restock(lot_id)
+        vtx.db.set_shop_restock(lot_id, restock_enabled=0 if (row and row["restock_enabled"]) else 1)
+        _render(c.message.chat.id, c.message.id, lot_id)
+        bot.answer_callback_query(c.id)
+
+    def unbind(c: CallbackQuery):
+        lot_id = c.data.split(":")[1]
+        vtx.db.set_shop_restock(lot_id, position_id="", restock_enabled=0)   # position_id="" -> NULL
+        _render(c.message.chat.id, c.message.id, lot_id)
+        bot.answer_callback_query(c.id, "Отвязано")
+
+    def bind_start(c: CallbackQuery):
+        lot_id = c.data.split(":")[1]
+        m = bot.send_message(c.message.chat.id, "🔗 Пришлите <b>ID позиции</b> магазина (число):")
+        tg.set_state(c.message.chat.id, m.id, c.from_user.id, _BIND, {"lot_id": lot_id})
+        bot.answer_callback_query(c.id)
+
+    def bind_input(m: Message):
+        lot_id = _lot_from_state(m)
+        tg.clear_state(m.chat.id, m.from_user.id, True)
+        ok, text = bind_position(vtx, lot_id, m.text)
+        bot.send_message(m.chat.id, text)
+        _send_panel(m.chat.id, lot_id)
+
+    def search_start(c: CallbackQuery):
+        lot_id = c.data.split(":")[1]
+        if getattr(vtx, "shop", None) is None:
+            return bot.answer_callback_query(c.id, "Магазин выключен ([Shop].enabled=0)", show_alert=True)
+        m = bot.send_message(c.message.chat.id, "🔎 Пришлите <b>название</b> позиции для поиска:")
+        tg.set_state(c.message.chat.id, m.id, c.from_user.id, _SEARCH, {"lot_id": lot_id})
+        bot.answer_callback_query(c.id)
+
+    def search_input(m: Message):
+        lot_id = _lot_from_state(m)
+        tg.clear_state(m.chat.id, m.from_user.id, True)
+        shop = getattr(vtx, "shop", None)
+        if shop is None:
+            return bot.send_message(m.chat.id, "Магазин выключен.")
+        try:
+            results = shop.search_catalog(m.text.strip(), limit=10)
+        except Exception as e:
+            return bot.send_message(m.chat.id, f"Ошибка поиска: {e}")
+        if not results:
+            return bot.send_message(m.chat.id, "Ничего не найдено. Попробуйте другое название.")
+        kb = K()
+        for pos in results[:10]:
+            kb.add(B(f"{pos.get('name')} · {pos.get('price')} · {pos.get('products_available')}шт (#{pos.get('id')})",
+                     callback_data=f"{_PICK}:{lot_id}:{pos.get('id')}"))
+        kb.add(B("◀️ К лоту", callback_data=f"{CBT.EDIT_ADUMP_LOT}:{lot_id}"))
+        bot.send_message(m.chat.id, "Выберите позицию для привязки:", reply_markup=kb)
+
+    def pick(c: CallbackQuery):
+        _, lot_id, pid = c.data.split(":")
+        ok, text = bind_position(vtx, lot_id, pid)
+        bot.answer_callback_query(c.id)
+        bot.send_message(c.message.chat.id, text)
+        _send_panel(c.message.chat.id, lot_id)
+
+    def _edit_int_start(c: CallbackQuery, state, prompt):
+        lot_id = c.data.split(":")[1]
+        m = bot.send_message(c.message.chat.id, prompt)
+        tg.set_state(c.message.chat.id, m.id, c.from_user.id, state, {"lot_id": lot_id})
+        bot.answer_callback_query(c.id)
+
+    def _edit_int_input(m: Message, field):
+        lot_id = _lot_from_state(m)
+        tg.clear_state(m.chat.id, m.from_user.id, True)
+        ok, text = set_restock_int(vtx, lot_id, field, m.text)
+        bot.send_message(m.chat.id, text)
+        _send_panel(m.chat.id, lot_id)
+
+    def emin_start(c): _edit_int_start(c, _EMIN, "✏️ Докупать, когда остаток на FunPay меньше этого числа:")
+    def emin_input(m): _edit_int_input(m, "min_stock")
+    def ebuy_start(c): _edit_int_start(c, _EBUY, "✏️ Сколько штук докупать за раз:")
+    def ebuy_input(m): _edit_int_input(m, "buy_restock")
+    def eunits_start(c): _edit_int_start(c, _EUNITS, "✏️ Сколько штук магазина = 1 продажа на FunPay:")
+    def eunits_input(m): _edit_int_input(m, "units_per_sale")
+
+    tg.cbq_handler(open_shop_lot, lambda c: c.data.startswith(f"{CBT.SHOP_LOT}:"))
+    tg.cbq_handler(toggle, lambda c: c.data.startswith(f"{_TOGGLE}:"))
+    tg.cbq_handler(unbind, lambda c: c.data.startswith(f"{_UNBIND}:"))
+    tg.cbq_handler(bind_start, lambda c: c.data.startswith(f"{_BIND}:"))
+    tg.msg_handler(bind_input, func=lambda m: m.text and tg.check_state(m.chat.id, m.from_user.id, _BIND))
+    tg.cbq_handler(search_start, lambda c: c.data.startswith(f"{_SEARCH}:"))
+    tg.msg_handler(search_input, func=lambda m: m.text and tg.check_state(m.chat.id, m.from_user.id, _SEARCH))
+    tg.cbq_handler(pick, lambda c: c.data.startswith(f"{_PICK}:"))
+    tg.cbq_handler(emin_start, lambda c: c.data.startswith(f"{_EMIN}:"))
+    tg.msg_handler(emin_input, func=lambda m: m.text and tg.check_state(m.chat.id, m.from_user.id, _EMIN))
+    tg.cbq_handler(ebuy_start, lambda c: c.data.startswith(f"{_EBUY}:"))
+    tg.msg_handler(ebuy_input, func=lambda m: m.text and tg.check_state(m.chat.id, m.from_user.id, _EBUY))
+    tg.cbq_handler(eunits_start, lambda c: c.data.startswith(f"{_EUNITS}:"))
+    tg.msg_handler(eunits_input, func=lambda m: m.text and tg.check_state(m.chat.id, m.from_user.id, _EUNITS))
+
+
+BIND_TO_PRE_INIT = [init_shop_cp]

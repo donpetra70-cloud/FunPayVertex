@@ -182,7 +182,12 @@ class _FakeShop:
     def get_position(self, position_id):
         if position_id in self.errors:
             raise ShopAPIError(500, "boom", "err")
-        return {"id": position_id, "price": self.prices.get(position_id)}
+        return {"id": position_id, "name": f"POS{position_id}",
+                "price": self.prices.get(position_id), "products_available": 100}
+
+    def search_catalog(self, q, limit=10, offset=0):
+        return [{"id": pid, "name": f"POS{pid}", "price": pr, "products_available": 100}
+                for pid, pr in self.prices.items()]
 
 
 class _FakeV:
@@ -231,9 +236,60 @@ def test_sync():
     check("sync: цена после нулевой не затёрта", db.get_dumping_lot(100)["product_price"] == "0.002")
 
 
+def test_panel():
+    print("\n=== shop_cp (панель маппинга, чистая логика) ===")
+    from tg_bot import shop_cp, CBT
+    db = fresh_db("vtx_test_shoppanel.db")
+
+    check("parse_int валид", shop_cp.parse_int("5", minv=0) == 5)
+    check("parse_int < minv -> None", shop_cp.parse_int("0", minv=1) is None)
+    check("parse_int мусор -> None", shop_cp.parse_int("abc") is None)
+
+    # bind при выключенном магазине -> отказ, ничего не сохраняем
+    ok, txt = shop_cp.bind_position(_FakeV(db, None), 500, "67")
+    check("bind: магазин выключен -> отказ", ok is False and "выключ" in txt.lower())
+    check("bind: при выключенном ничего не сохранил", db.get_shop_restock(500) is None)
+
+    # bind с магазином: валидная позиция
+    v = _FakeV(db, _FakeShop({67: 0.001}))
+    ok, txt = shop_cp.bind_position(v, 500, "67")
+    check("bind: валидная позиция -> ok", ok is True)
+    check("bind: position_id сохранён", db.get_shop_restock(500)["position_id"] == 67)
+
+    # bind: несуществующая позиция / мусор
+    check("bind: ошибка позиции -> отказ", shop_cp.bind_position(_FakeV(db, _FakeShop({}, errors=[99])), 500, "99")[0] is False)
+    check("bind: мусорный id -> отказ", shop_cp.bind_position(v, 500, "xyz")[0] is False)
+
+    # set_restock_int
+    check("set min_stock", shop_cp.set_restock_int(v, 500, "min_stock", "5")[0] and db.get_shop_restock(500)["min_stock"] == 5)
+    check("set buy_restock", shop_cp.set_restock_int(v, 500, "buy_restock", "100")[0] and db.get_shop_restock(500)["buy_restock"] == 100)
+    check("set units_per_sale 0 -> отказ (minv=1)", shop_cp.set_restock_int(v, 500, "units_per_sale", "0")[0] is False)
+    check("set units_per_sale 2", shop_cp.set_restock_int(v, 500, "units_per_sale", "2")[0] and db.get_shop_restock(500)["units_per_sale"] == 2)
+
+    # текст панели
+    txt = shop_cp.format_shop_panel_text(v, 500)
+    check("panel text: содержит позицию", "67" in txt)
+    check("panel text: магазин вкл -> нет предупреждения о выкл", "Магазин выключен" not in txt)
+    check("panel text: магазин выкл -> предупреждение", "Магазин выключен" in shop_cp.format_shop_panel_text(_FakeV(db, None), 500))
+
+    # клавиатура: bound -> кнопки рестока есть; unbound -> нет
+    flat = [b.callback_data for r in shop_cp.shop_panel_kb(v, 500).keyboard for b in r]
+    check("kb bound: есть toggle", any(cd.startswith("shop.toggle:") for cd in flat))
+    check("kb bound: есть unbind", any(cd.startswith("shop.unbind:") for cd in flat))
+    check("kb bound: есть 'К лоту'", any(cd.startswith(f"{CBT.EDIT_ADUMP_LOT}:500") for cd in flat))
+    flat2 = [b.callback_data for r in shop_cp.shop_panel_kb(v, 999).keyboard for b in r]
+    check("kb unbound: нет toggle", not any(cd.startswith("shop.toggle:") for cd in flat2))
+    check("kb unbound: есть привязать/поиск", any(cd.startswith("shop.bind:") for cd in flat2))
+
+    # тумблер рестока (эмуляция toggle: enabled 0->1)
+    db.set_shop_restock(500, restock_enabled=1)
+    check("restock enabled -> в списке рестока", any(r["lot_id"] == 500 for r in db.list_shop_restock_enabled()))
+
+
 if __name__ == "__main__":
     test_client()
     test_db()
     test_sync()
+    test_panel()
     print("\n" + ("ВСЕ ТЕСТЫ ПРОЙДЕНЫ ✅" if not FAILS else f"ПРОВАЛЫ ({len(FAILS)}): {FAILS}"))
     sys.exit(1 if FAILS else 0)
