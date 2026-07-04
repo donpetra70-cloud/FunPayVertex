@@ -29,13 +29,13 @@ DEFAULT_DB_PATH = "storage/vertex.db"
 # ---- настройки автодемпинга (таблица dumping_settings) ----
 # 11 «живых» полей секции лота из старого configs/auto_dumping.cfg
 # (мёртвые fakePrice/realPrice из удалённого Fake Price НЕ переносим).
-_DUMPING_COLS = ("name", "enabled", "only_online", "only_autodelivery", "static",
+_DUMPING_COLS = ("name", "enabled", "only_online", "only_autodelivery",
                  "dumping_percent", "max_limit", "min_limit", "lots_filter",
                  "product_price", "markup")
-_DUMPING_BOOL_COLS = frozenset(("enabled", "only_online", "only_autodelivery", "static"))
+_DUMPING_BOOL_COLS = frozenset(("enabled", "only_online", "only_autodelivery"))
 # Шаблон по умолчанию при добавлении лота (как старый add_lot в панели).
 _DUMPING_DEFAULTS = {
-    "name": "", "enabled": 1, "only_online": 0, "only_autodelivery": 0, "static": 0,
+    "name": "", "enabled": 1, "only_online": 0, "only_autodelivery": 0,
     "dumping_percent": "1.0", "max_limit": "", "min_limit": "", "lots_filter": "",
     "product_price": "", "markup": "",
 }
@@ -126,7 +126,6 @@ class Database:
                     enabled           INTEGER DEFAULT 0,
                     only_online       INTEGER DEFAULT 0,
                     only_autodelivery INTEGER DEFAULT 0,
-                    static            INTEGER DEFAULT 0,
                     dumping_percent   TEXT    DEFAULT '1.0',
                     max_limit         TEXT    DEFAULT '',
                     min_limit         TEXT    DEFAULT '',

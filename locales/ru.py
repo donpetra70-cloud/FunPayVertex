@@ -540,8 +540,7 @@ adump_panel_text = "<b><a href=\"https://funpay.com/lots/offer?id={}\">{}</a></b
                    "<b>Минимальный порог:</b> <code>{}</code>\n\n"\
                    "<b>Регулярное выражение для фильрации лотов:</b>\n<code>{}</code>\n\n"\
                    "<b>Закупочная цена:</b> <code>{}</code>\n"\
-                   "<b>Наценка:</b> <code>{}</code>\n"\
-                   "<b>Статичная цена:</b> {}"
+                   "<b>Наценка:</b> <code>{}</code>"
 btn_toggle_only_online = "{} Продавцы онлайн"
 btn_toggle_only_autodelivery = "{} Лоты с авто-выдачей"
 btn_edit_adump_percent = "✏️ Процент демпинга"

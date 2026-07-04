@@ -37,7 +37,6 @@ def init_auto_dumping_cp(vtx: Vertex, *args):
         dunping_percent = vtx.ADUMP_CFG.get(lot_id, "dumping_percent")
         max_limit = vtx.ADUMP_CFG.get(lot_id, "max_limit") or "❌"
         lots_filter = vtx.ADUMP_CFG.get(lot_id, "lots_filter") or "Не установлено"
-        static = "✅" if vtx.ADUMP_CFG.getboolean(lot_id, "static") else "❌"
 
         lot_fields = vtx.account.get_lot_fields(int(lot_id))
         lot = vtx.profile.get_lot(lot_id)
@@ -72,7 +71,6 @@ def init_auto_dumping_cp(vtx: Vertex, *args):
                 lots_filter,
                 product_price,
                 markup,
-                static,
             ),
             "reply_markup": kb.dumping_lot_panel(vtx, lot_id, int(lot_fields.fields['node_id'])),
         }
@@ -97,7 +95,6 @@ def init_auto_dumping_cp(vtx: Vertex, *args):
         vtx.ADUMP_CFG.set(lot_id, "lots_filter", "")
         vtx.ADUMP_CFG.set(lot_id, "product_price", "")
         vtx.ADUMP_CFG.set(lot_id, "markup", "")
-        vtx.ADUMP_CFG.set(lot_id, "static", "0")
 
         vtx.save_config(vtx.ADUMP_CFG, "configs/auto_dumping.cfg")
         logger.info(_("adump_linked", lot_id))
@@ -514,23 +511,8 @@ def init_auto_dumping_cp(vtx: Vertex, *args):
         message_data["chat_id"] = m.chat.id
         bot.send_message(**message_data)
         tg.clear_state(m.chat.id, m.from_user.id)
-    
-    
-    def toggle_static(c: CallbackQuery):
-        """
-        Включает/выключает статичность лота.
-        """
-        lot_id = c.data.split(":")[1]
-        static = vtx.ADUMP_CFG.getint(lot_id, "static")
-        static = "0" if static else "1"
-        vtx.ADUMP_CFG.set(lot_id, "static", static)
-        vtx.save_config(vtx.ADUMP_CFG, "configs/auto_dumping.cfg")
-        message_data = lot_panel(vtx, lot_id)
-        message_data["chat_id"] = c.message.chat.id
-        message_data["message_id"] = c.message.id
-        bot.edit_message_text(**message_data)
-    
-    
+
+
     def act_edit_category_markup(c: CallbackQuery):
         """
         Открывает меню изменения маржи категории.
@@ -604,8 +586,6 @@ def init_auto_dumping_cp(vtx: Vertex, *args):
     
     tg.cbq_handler(act_edit_lot_markup, lambda c: c.data.startswith(f"{CBT.ADUMP_EDIT_LOT_MARKUP}:"))
     tg.msg_handler(edit_lot_markup, func=lambda m: tg.check_state(m.chat.id, m.from_user.id, CBT.ADUMP_EDIT_LOT_MARKUP))
-    
-    tg.cbq_handler(toggle_static, lambda c: c.data.startswith(f"{CBT.ADUMP_TOGGLE_STATIC}:"))
     
     tg.cbq_handler(act_edit_category_markup, lambda c: c.data.startswith(f"{CBT.ADUMP_EDIT_CATEGORY_MARKUP}:"))
     tg.msg_handler(edit_category_markup, func=lambda m: tg.check_state(m.chat.id, m.from_user.id, CBT.ADUMP_EDIT_CATEGORY_MARKUP))

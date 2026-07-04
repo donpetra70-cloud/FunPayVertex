@@ -303,7 +303,6 @@ def load_auto_dumping_config(config_path: str):
             check_param("lots_filter", config[lot_id], valid_values=[None])
             check_param("markup", config[lot_id], valid_values=[None])
             check_param("product_price", config[lot_id], valid_values=[None])
-            check_param("static", config[lot_id], valid_values=["0", "1"])
         except (ParamNotFoundError, EmptyValueError, ValueNotValidError) as e:
             raise ConfigParseError(config_path, lot_id, e)
         

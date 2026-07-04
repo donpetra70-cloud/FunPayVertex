@@ -695,7 +695,6 @@ def dumping_lot_panel(vtx: Vertex, lot_id: str, subcat_id: int) -> K:
     
     return K()\
         .add(B(_("gs_auto_dumping", l("enabled")), None, f"{CBT.EDIT_AUTO_DUMPING_LOT_STATUS}:{lot_id}"))\
-        .add(B(l("static") + " Статичная цена", None, f"{CBT.ADUMP_TOGGLE_STATIC}:{lot_id}"))\
         .row(
             B(_("btn_toggle_only_online", l("only_online")), None, f"{CBT.EDIT_AUTO_DUMPING_ONLY_ONLINE}:{lot_id}"),
             B(_("btn_toggle_only_autodelivery", l("only_autodelivery")), None, f"{CBT.EDIT_AUTO_DUMPING_ONLY_AUTODELIVERY}:{lot_id}")

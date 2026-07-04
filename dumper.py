@@ -127,10 +127,6 @@ def dumping_loop(vertex: Vertex):
                         logger.info(f"{Fore.BLUE}All lots in subcategory are disabled.{Style.RESET_ALL}")
                         continue
                     
-                    if all(vertex.ADUMP_CFG.getboolean(str(lot_id), "static") for lot_id in lots_in_subcategory):
-                        logger.info(f"{Fore.BLUE}All lots in subcategory are static.{Style.RESET_ALL}")
-                        continue
-                    
                     lots_table = vertex.account.get_subcategory_public_lots(subcategory.type, subcategory.id)
                     lots_table = sorted(lots_table, key=lambda x: x.price)
                     
@@ -144,10 +140,6 @@ def dumping_loop(vertex: Vertex):
                         
                         if not vertex.ADUMP_CFG.getboolean(lot_id, "enabled"):
                             logger.info(f"{Fore.BLUE}Lot is disabled.{Style.RESET_ALL}")
-                            continue
-                        
-                        if vertex.ADUMP_CFG.getboolean(lot_id, "static"):
-                            logger.info(f"{Fore.BLUE}Lot is static.{Style.RESET_ALL}")
                             continue
                         
                         dumped, note = dump(vertex, lot_id, lots_table)

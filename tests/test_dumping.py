@@ -48,13 +48,13 @@ def sample_cfg():
     c.add_section("53408453")
     for k, v in [("name", "Лот A"), ("enabled", "1"), ("only_online", "1"), ("only_autodelivery", "0"),
                  ("dumping_percent", "0.1"), ("max_limit", ""), ("min_limit", ""), ("lots_filter", ""),
-                 ("product_price", "7.8"), ("markup", "1.0"), ("static", "0"),
+                 ("product_price", "7.8"), ("markup", "1.0"),
                  ("fakePrice", "0"), ("realPrice", "")]:   # мёртвые поля — должны быть отброшены
         c.set("53408453", k, v)
     c.add_section("53408789")
     for k, v in [("name", "Лот B"), ("enabled", "0"), ("only_online", "0"), ("only_autodelivery", "0"),
                  ("dumping_percent", "0.1"), ("max_limit", "85"), ("min_limit", ""), ("lots_filter", "EA"),
-                 ("product_price", "20.25"), ("markup", "1.0"), ("static", "1")]:
+                 ("product_price", "20.25"), ("markup", "1.0")]:
         c.set("53408789", k, v)
     return c
 
@@ -74,13 +74,10 @@ def test():
     # --- чтение (как configparser) ---
     check("sections() = оба лота", set(d.sections()) == {"53408453", "53408789"})
     check("get bool enabled -> '1'", d.get("53408453", "enabled") == "1")
-    check("get bool static -> '0'", d.get("53408453", "static") == "0")
     check("get text product_price", d.get("53408453", "product_price") == "7.8")
     check("get пустое -> ''", d.get("53408453", "max_limit") == "")
     check("get text max_limit '85'", d.get("53408789", "max_limit") == "85")
     check("getboolean enabled True", d.getboolean("53408453", "enabled") is True)
-    check("getboolean static False", d.getboolean("53408453", "static") is False)
-    check("getboolean static B True", d.getboolean("53408789", "static") is True)
     check("getfloat product_price", abs(d.getfloat("53408453", "product_price") - 7.8) < 1e-9)
 
     # missing row -> NoSectionError (демпер это ловит)
@@ -112,13 +109,13 @@ def test():
     d.add_section("70000001")
     check("add_section создаёт строку", d.has_section("70000001"))
     check("add_section дефолт enabled=1", d.get("70000001", "enabled") == "1")
-    full = ("name", "enabled", "only_online", "only_autodelivery", "static", "dumping_percent",
+    full = ("name", "enabled", "only_online", "only_autodelivery", "dumping_percent",
             "max_limit", "min_limit", "lots_filter", "product_price", "markup")
     check("add_section: все поля на месте", all(k in d["70000001"] for k in full))
 
     # частичное добавление (codes_activator toggle_adump) больше не даёт неполную секцию
     d.add_section("70000002"); d.set("70000002", "enabled", "1"); d.set("70000002", "product_price", "3.0")
-    check("частичное добавление: схема полная", all(k in d["70000002"] for k in ("max_limit", "min_limit", "markup", "static")))
+    check("частичное добавление: схема полная", all(k in d["70000002"] for k in ("max_limit", "min_limit", "markup")))
 
     # remove_section
     check("remove_section True", d.remove_section("70000002") is True)
@@ -136,7 +133,7 @@ def test():
     cfg2.add_section("11111111")
     for k, v in [("name", "X"), ("enabled", "1"), ("only_online", "0"), ("only_autodelivery", "0"),
                  ("dumping_percent", "1.0"), ("max_limit", ""), ("min_limit", ""), ("lots_filter", ""),
-                 ("product_price", ""), ("markup", ""), ("static", "0")]:
+                 ("product_price", ""), ("markup", "")]:
         cfg2.set("11111111", k, v)
     d.replace_all(cfg2)
     check("replace_all заменил всё", d.sections() == ["11111111"])
