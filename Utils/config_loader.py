@@ -97,6 +97,15 @@ def load_main_config(config_path: str):
             "successMessage": "any"
         },
 
+        # Фаза 3: интеграция REST API магазина (DPGame) — авто-ресток + порог цены демпера.
+        # token — секрет (пользователь заполняет сам), поэтому any+empty (бот стартует с пустым).
+        "Shop": {
+            "enabled": ["0", "1"],
+            "baseURL": "any",
+            "token": "any+empty",
+            "pollInterval": "any"
+        },
+
         "BlockList": {
             "blockDelivery": ["0", "1"],
             "blockResponse": ["0", "1"],
@@ -154,6 +163,21 @@ def load_main_config(config_path: str):
             "language": ["ru", "eng"]
         }
     }
+
+    # UPDATE Фаза 3: секция [Shop] новая — для старых конфигов досоздаём её с дефолтами ДО валидации,
+    # иначе отсутствие секции уронило бы загрузку (SectionNotFoundError) у всех существующих установок.
+    _shop_defaults = {"enabled": "0", "baseURL": "https://wholesale.dpgame.shop",
+                      "token": "", "pollInterval": "480"}
+    if "Shop" not in config.sections():
+        config.add_section("Shop")
+    _shop_changed = False
+    for _k, _dv in _shop_defaults.items():
+        if _k not in config["Shop"]:
+            config.set("Shop", _k, _dv)
+            _shop_changed = True
+    if _shop_changed:
+        with open(config_path, "w", encoding="utf-8") as f:
+            config.write(f)
 
     for section_name in values:
         if section_name not in config.sections():

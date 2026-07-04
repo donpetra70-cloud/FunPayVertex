@@ -771,7 +771,9 @@ def check_products_amount_handler(v: Vertex, e: NewOrderEvent, *args):
     if not lot_fields or lot_fields.fields.get("auto_delivery", "") != "on":
         return
     
-    secrets = len(lot_fields.fields["secrets"])
+    # Считаем ТОВАРЫ (непустые строки secrets), а не символы: раньше len(строки) фактически ловил
+    # только 0/1-символьный secrets, поэтому «Остался 1 товар» почти никогда не срабатывал.
+    secrets = len([s for s in lot_fields.fields.get("secrets", "").split("\n") if s.strip()])
     if secrets == 1:
         v.telegram.send_notification(f"<b>⚠️ Остался 1 товар для лота {lot.title} (ID:{lot.id})</b>", notification_type=utils.NotificationTypes.products_alert)
     elif secrets == 0:

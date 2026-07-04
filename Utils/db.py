@@ -52,6 +52,19 @@ def _to_db_bool(v) -> int:
     return 1 if str(v).strip().lower() in _BOOL_TRUE else 0
 
 
+# ---- Фаза 3: настройки авто-рестока магазина (таблица shop_restock) ----
+_SHOP_RESTOCK_COLS = ("position_id", "restock_enabled", "min_stock", "buy_restock", "units_per_sale")
+
+
+def _coerce_shop_field(key: str, value):
+    """Приводит значение поля shop_restock к типу БД (все — целые; пусто/None -> NULL)."""
+    if value is None or value == "":
+        return None
+    if key == "restock_enabled":
+        return _to_db_bool(value)
+    return int(value)   # position_id / min_stock / buy_restock / units_per_sale
+
+
 def _dumping_rows_from_cfg(cfg) -> list[dict]:
     """ConfigParser -> список строк dumping_settings (только 11 живых полей; секции = цифры)."""
     rows = []
@@ -134,6 +147,30 @@ class Database:
                     markup            TEXT    DEFAULT '',
                     updated_at        TEXT
                 );
+
+                -- Фаза 3: маппинг FunPay-лота на позицию магазина + настройки авто-рестока (на лот).
+                CREATE TABLE IF NOT EXISTS shop_restock (
+                    lot_id          INTEGER PRIMARY KEY,
+                    position_id     INTEGER,
+                    restock_enabled INTEGER DEFAULT 0,
+                    min_stock       INTEGER DEFAULT 0,
+                    buy_restock     INTEGER DEFAULT 0,
+                    units_per_sale  INTEGER DEFAULT 1,
+                    updated_at      TEXT
+                );
+
+                -- Фаза 3: буфер купленных ключей («оплаченные ключи не теряются»). Купили -> сюда
+                -- (delivered=0) -> записали в secrets FunPay -> delivered=1. При сбое/рестарте досылаем.
+                CREATE TABLE IF NOT EXISTS shop_keys (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    lot_id      INTEGER,
+                    position_id INTEGER,
+                    purchase_id INTEGER,
+                    code        TEXT,
+                    created_at  TEXT,
+                    delivered   INTEGER DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_shop_keys_pending ON shop_keys(lot_id, delivered);
                 """
             )
 
@@ -355,6 +392,73 @@ class Database:
             conn.execute("INSERT INTO meta(key, value) VALUES('dumping_migrated','1') "
                          "ON CONFLICT(key) DO UPDATE SET value='1';")
         return len(rows)
+
+    # ------------------------------------------------- Фаза 3: shop_restock
+    def get_shop_restock(self, lot_id) -> sqlite3.Row | None:
+        with self._connect() as conn:
+            return conn.execute("SELECT * FROM shop_restock WHERE lot_id = ?;",
+                                (int(lot_id),)).fetchone()
+
+    def list_shop_restock_enabled(self) -> list[sqlite3.Row]:
+        """Лоты с включённым рестоком И привязанной позицией магазина (для будущего цикла опроса)."""
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT * FROM shop_restock WHERE restock_enabled = 1 AND position_id IS NOT NULL "
+                "ORDER BY lot_id;").fetchall()
+
+    def set_shop_restock(self, lot_id, **fields) -> None:
+        """Создаёт/обновляет строку рестока лота. Принимает подмножество _SHOP_RESTOCK_COLS
+        (position_id / restock_enabled / min_stock / buy_restock / units_per_sale)."""
+        updates = {k: fields[k] for k in _SHOP_RESTOCK_COLS if k in fields}
+        with self._write_lock, self._connect() as conn:
+            conn.execute("INSERT OR IGNORE INTO shop_restock(lot_id, updated_at) VALUES (?, ?);",
+                         (int(lot_id), _now()))
+            if updates:
+                sets = ", ".join(f"{k} = ?" for k in updates) + ", updated_at = ?"
+                params = [_coerce_shop_field(k, v) for k, v in updates.items()] + [_now(), int(lot_id)]
+                conn.execute(f"UPDATE shop_restock SET {sets} WHERE lot_id = ?;", params)
+
+    def delete_shop_restock(self, lot_id) -> bool:
+        with self._write_lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM shop_restock WHERE lot_id = ?;", (int(lot_id),))
+            return cur.rowcount > 0
+
+    # ---------------------------------------- Фаза 3: shop_keys (буфер ключей)
+    def add_shop_keys(self, lot_id, position_id, purchase_id, codes: Iterable[str]) -> int:
+        """Кладёт купленные коды в буфер (delivered=0). Возвращает число сохранённых непустых кодов."""
+        codes = [str(c).strip() for c in codes if c is not None and str(c).strip()]
+        if not codes:
+            return 0
+        now = _now()
+        pid = int(position_id) if position_id is not None else None
+        buy = int(purchase_id) if purchase_id is not None else None
+        rows = [(int(lot_id), pid, buy, c, now) for c in codes]
+        with self._write_lock, self._connect() as conn:
+            conn.executemany(
+                "INSERT INTO shop_keys(lot_id, position_id, purchase_id, code, created_at, delivered) "
+                "VALUES (?, ?, ?, ?, ?, 0);", rows)
+        return len(codes)
+
+    def get_undelivered_keys(self, lot_id=None) -> list[sqlite3.Row]:
+        with self._connect() as conn:
+            if lot_id is None:
+                return conn.execute(
+                    "SELECT * FROM shop_keys WHERE delivered = 0 ORDER BY id;").fetchall()
+            return conn.execute(
+                "SELECT * FROM shop_keys WHERE delivered = 0 AND lot_id = ? ORDER BY id;",
+                (int(lot_id),)).fetchall()
+
+    def count_undelivered_keys(self, lot_id) -> int:
+        with self._connect() as conn:
+            return conn.execute("SELECT COUNT(*) FROM shop_keys WHERE delivered = 0 AND lot_id = ?;",
+                                (int(lot_id),)).fetchone()[0]
+
+    def mark_shop_keys_delivered(self, ids: Iterable[int]) -> None:
+        ids = [(int(i),) for i in ids]
+        if not ids:
+            return
+        with self._write_lock, self._connect() as conn:
+            conn.executemany("UPDATE shop_keys SET delivered = 1 WHERE id = ?;", ids)
 
 
 class _DumpingSection:

@@ -721,7 +721,7 @@ def init_codes_activator_cp(vtx: Vertex, *args) -> None:
     def toggle(c: CallbackQuery):
         is_enabled = vtx.MAIN_CFG.getboolean("CodesActivator", "enabled")
         vtx.MAIN_CFG.set("CodesActivator", "enabled", str(int(not is_enabled)))
-        vtx.save_config()
+        vtx.save_config(vtx.MAIN_CFG, "configs/_main.cfg")
         menu(c)
     
     def update_lots_callback(c: CallbackQuery):
@@ -736,7 +736,7 @@ def init_codes_activator_cp(vtx: Vertex, *args) -> None:
     def act_edit_token(m: Message):
         tg.clear_state(m.chat.id, m.from_user.id, True)
         vtx.MAIN_CFG.set("CodesActivator", "token", m.text.strip())
-        vtx.save_config()
+        vtx.save_config(vtx.MAIN_CFG, "configs/_main.cfg")
         bot.send_message(m.chat.id, "✅ Токен успешно обновлён!")
     
     def edit_comission(c: CallbackQuery):
@@ -750,7 +750,7 @@ def init_codes_activator_cp(vtx: Vertex, *args) -> None:
         except (ValueError, TypeError): return bot.send_message(m.chat.id, "❌ Неверный формат комиссии")
         if not 0 <= comission <= 100: return bot.send_message(m.chat.id, "❌ Комиссия должна быть от 0 до 100%")
         vtx.MAIN_CFG.set("CodesActivator", "comission", str(comission))
-        vtx.save_config()
+        vtx.save_config(vtx.MAIN_CFG, "configs/_main.cfg")
         bot.send_message(m.chat.id, "✅ Комиссия успешно обновлена!")
     
     def progile_lots(c: CallbackQuery):
