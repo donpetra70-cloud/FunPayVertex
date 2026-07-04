@@ -841,6 +841,18 @@ def start_order_tracking(v: Vertex, *args):
     orders.start_order_sync(v)
 
 
+def start_health_monitor(v: Vertex, *args):
+    """
+    Запускает фоновый мониторинг здоровья парсинга FunPay: периодически проверяет, что ключевые
+    парсеры (список заказов, категории, валюта) не сломались МОЛЧА, и шлёт владельцу критический
+    алерт в Telegram при поломке. Также следит за heartbeat'ом демпера (отдельный процесс).
+    Работает независимо от Google Sheets.
+    """
+    from threading import Thread
+    from Utils import health
+    Thread(target=health.health_loop, args=(v,), daemon=True).start()
+
+
 BIND_TO_INIT_MESSAGE = [save_init_chats_handler]
 
 BIND_TO_LAST_CHAT_MESSAGE_CHANGED = [old_log_msg_handler,
@@ -874,4 +886,4 @@ BIND_TO_ORDER_STATUS_CHANGED = [send_thank_u_message_handler, send_order_confirm
 
 BIND_TO_POST_DELIVERY = [send_delivery_notification_handler]
 
-BIND_TO_POST_START = [send_bot_started_notification_handler, init_sheet, start_order_tracking]
+BIND_TO_POST_START = [send_bot_started_notification_handler, init_sheet, start_order_tracking, start_health_monitor]

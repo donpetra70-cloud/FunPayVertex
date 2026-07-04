@@ -72,6 +72,78 @@ except:
 
 ERRORED_LOTS_CACHE: TTLCache[str, bool] = TTLCache(maxsize=1000, ttl=60 * 10)
 
+# --- Защита от необратимого удаления настроек демпинга (см. _resolve_missing_lots) ---
+# get_lot_fields() возвращает None по наличию <p class="lead"> на странице лота — но этот элемент
+# может появиться и НЕ из-за реального удаления лота (баннер/редизайн/временный сбой вёрстки).
+# Раньше демпер удалял настройки лота при ПЕРВОМ же None, что при регрессе парсера могло разом
+# снести конфиг у всех лотов. Теперь удаляем только после стрика, а массовое исчезновение считаем
+# поломкой парсера и удаления подавляем.
+NOT_FOUND_NOTE = "Lot not found"
+NOT_FOUND_STREAK: dict[str, int] = {}   # lot_id -> сколько проходов подряд «не найден»
+DELETE_AFTER_STREAK = 3                 # удаляем настройки лота только после стольких проходов подряд
+MASS_VANISH_MIN = 5                     # массовым исчезновением считаем от стольких лотов за проход
+MASS_VANISH_FRACTION = 0.5             # ...и не меньше этой доли от проверенных за проход
+_DUMPER_ALERT_TS: dict[str, float] = {}
+
+
+def _dumper_alert(vertex: Vertex, key: str, text: str) -> None:
+    """Троттлящийся (раз в 6ч по key) критический алерт владельцу из процесса демпера.
+    Демпер инициализирует свой telegram при старте (см. __main__), поэтому шлём напрямую.
+    Никогда не роняет цикл демпинга."""
+    now = time.time()
+    if now - _DUMPER_ALERT_TS.get(key, 0) < 6 * 3600:
+        return
+    _DUMPER_ALERT_TS[key] = now
+    tg = getattr(vertex, "telegram", None)
+    if not tg:
+        return
+    try:
+        tg.send_notification(f"⚠️ <b>Демпер</b>\n\n{text}",
+                             notification_type=tg_bot.utils.NotificationTypes.critical)
+    except Exception:
+        logger.debug("TRACEBACK", exc_info=True)
+
+
+def _resolve_missing_lots(vertex: Vertex, not_found: set[str], checked: set[str]) -> None:
+    """Решает судьбу лотов, которые get_lot_fields() вернул как «не найдены» в этом проходе.
+
+    Две защиты вместо прежнего немедленного remove_section:
+      • стрик — удаляем настройки лота только после DELETE_AFTER_STREAK проходов подряд «не найден»
+        (гасит разовый p.lead из-за баннера/сбоя вёрстки);
+      • предохранитель — если за один проход «исчезло» сразу много лотов (>= MASS_VANISH_MIN и
+        >= MASS_VANISH_FRACTION от проверенных), это почти наверняка сломанный парсер, а не реальные
+        удаления: НИЧЕГО не удаляем и шлём критический алерт.
+    """
+    # Сбрасываем стрик лотам, которые в этом проходе распарсились нормально.
+    for lot_id in list(NOT_FOUND_STREAK):
+        if lot_id in checked and lot_id not in not_found:
+            NOT_FOUND_STREAK.pop(lot_id, None)
+
+    if not not_found:
+        return
+
+    if len(not_found) >= MASS_VANISH_MIN and len(not_found) >= max(1, len(checked)) * MASS_VANISH_FRACTION:
+        logger.error(f"{Fore.WHITE + Back.RED}!!! Массовое исчезновение лотов: {len(not_found)} из "
+                     f"{len(checked)} — удаление настроек ПОДАВЛЕНО (вероятно, сломан парсер) !!!{Style.RESET_ALL}")
+        for lot_id in not_found:            # не копим стрик во время явной поломки
+            NOT_FOUND_STREAK.pop(lot_id, None)
+        _dumper_alert(vertex, "mass_vanish",
+                      f"За один проход «исчезло» {len(not_found)} из {len(checked)} лотов. Это похоже на "
+                      "сломанный парсер страницы лота, а не на реальные удаления. Автоудаление настроек "
+                      "демпинга ПОДАВЛЕНО, чтобы не потерять конфиг. Проверьте FunPay и логи.")
+        return
+
+    for lot_id in not_found:
+        NOT_FOUND_STREAK[lot_id] = NOT_FOUND_STREAK.get(lot_id, 0) + 1
+        if NOT_FOUND_STREAK[lot_id] >= DELETE_AFTER_STREAK:
+            vertex.ADUMP_CFG.remove_section(lot_id)
+            NOT_FOUND_STREAK.pop(lot_id, None)
+            logger.warning(f"{Fore.YELLOW}Лот {lot_id}: не найден {DELETE_AFTER_STREAK} проходов подряд — "
+                           f"настройки демпинга удалены.{Style.RESET_ALL}")
+            _dumper_alert(vertex, f"lot_removed_{lot_id}",
+                          f"Лот <code>{lot_id}</code> не найден {DELETE_AFTER_STREAK} проходов подряд — его "
+                          "настройки демпинга удалены из БД. Если лот жив, добавьте его в демпинг заново.")
+
 
 def update_configs(vertex: Vertex):
     vertex.MAIN_CFG = cfg_loader.load_main_config("configs/_main.cfg")
@@ -93,7 +165,15 @@ def dumping_loop(vertex: Vertex):
     while True:
         try:
             update_configs(vertex)
-            
+
+            # Heartbeat: основной бот читает его из meta и алертит, если демпер молчит (см. Utils/health.py).
+            # Пишем каждый проход, до проверки paused/enabled — сигнал «процесс демпера жив», а не «демпит».
+            if getattr(vertex, "db", None):
+                try:
+                    vertex.db.set_meta("dumper_heartbeat_ts", str(int(time.time())))
+                except Exception:
+                    logger.debug("TRACEBACK", exc_info=True)
+
             paused = getattr(vertex, "paused", False)
             enabled = vertex.MAIN_CFG["FunPay"].getboolean("autoDumping")
             if paused or not enabled:
@@ -111,6 +191,11 @@ def dumping_loop(vertex: Vertex):
                         enabled=0)
                 except Exception:
                     logger.debug("TRACEBACK", exc_info=True)
+
+            # За проход собираем лоты, которые get_lot_fields() вернул как «не найдены», и все реально
+            # проверенные — чтобы _resolve_missing_lots решил их судьбу (стрик + защита от массового исчезновения).
+            not_found_this_cycle: set[str] = set()
+            checked_this_cycle: set[str] = set()
 
             auto_dumping_lots = vertex.ADUMP_CFG.sections()
             for subcategory, lots in vertex.tg_profile.get_sorted_lots(2).items():
@@ -143,6 +228,9 @@ def dumping_loop(vertex: Vertex):
                             continue
                         
                         dumped, note = dump(vertex, lot_id, lots_table)
+                        checked_this_cycle.add(lot_id)
+                        if note == NOT_FOUND_NOTE:
+                            not_found_this_cycle.add(lot_id)
                         if dumped is True:
                             logger.info(f"{Fore.GREEN}Dumped: {Fore.YELLOW}{note}{Fore.GREEN}.{Style.RESET_ALL}")
                         else:
@@ -150,7 +238,11 @@ def dumping_loop(vertex: Vertex):
                         time.sleep(0.4)
                 except configparser.NoSectionError:
                     continue
-                    
+
+            # Судьба «не найденных» лотов решается ПОСЛЕ всего прохода: стрик + предохранитель от
+            # массового исчезновения (см. _resolve_missing_lots).
+            _resolve_missing_lots(vertex, not_found_this_cycle, checked_this_cycle)
+
             time.sleep(sleep_time)
                     
         except Exception as exc:
@@ -193,9 +285,11 @@ def dump(vertex: Vertex, lot_id: str, lots_table: list[FunPayAPI.types.LotShortc
         filters = {}
         lot = vertex.account.get_lot_fields(int(lot_id))
         if lot is None:
-            vertex.ADUMP_CFG.remove_section(lot_id)
-            vertex.save_config(vertex.ADUMP_CFG, "configs/auto_dumping.cfg")
-            return False, "Lot not found"
+            # НЕ удаляем настройки сразу: get_lot_fields() возвращает None по наличию <p class="lead">,
+            # который может появиться и не из-за реального удаления лота. Решение об удалении принимает
+            # dumping_loop -> _resolve_missing_lots после всего прохода (стрик + защита от массового
+            # исчезновения). Здесь только сообщаем.
+            return False, NOT_FOUND_NOTE
         
         if lot.active is False:
             return False, "Lot is not active"

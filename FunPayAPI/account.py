@@ -1423,7 +1423,12 @@ class Account:
                 prices[method] = {"price": price, "currency": method_currency}
 
         table_price = prices[min(prices, key=lambda x: prices[x]['price'])]['price']
-        commission_percent = 100 - (price / table_price * 100)
+        # Комиссия считается от ЦЕНЫ САМОГО ЛОТА (поле "price"), а не от price последней строки цикла
+        # выше (та переменная «утекала» из тела for и могла быть ценой отфильтрованной по валюте строки).
+        # Формула совпадает с потребителями (dumper.dump / auto_dumping_cp). Пустое поле -> комиссия 0.
+        self_price_raw = result.get("price")
+        self_price = float(self_price_raw) if self_price_raw else table_price
+        commission_percent = 100 - (self_price / table_price * 100)
 
         return types.LotFields(lot_id, prices, table_price, commission_percent, self.currency, result)
     
