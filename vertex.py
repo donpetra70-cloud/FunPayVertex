@@ -173,6 +173,20 @@ class Vertex(object):
         self.account = FunPayAPI.Account(self.MAIN_CFG["FunPay"]["golden_key"],
                                          self.MAIN_CFG["FunPay"]["user_agent"],
                                          proxy=self.proxy)
+
+        # Клиент магазина (Фаза 3): только если [Shop] включён и задан токен. None => синк цены/рестока
+        # не запускается (start_shop_sync no-op). Использует тот же прокси, что и FunPay.
+        self.shop = None
+        try:
+            shop_cfg = self.MAIN_CFG["Shop"]
+            if shop_cfg.getboolean("enabled") and shop_cfg.get("token", "").strip():
+                from Utils.shop_client import ShopClient
+                self.shop = ShopClient(shop_cfg.get("baseURL", ""), shop_cfg.get("token", ""),
+                                       proxies=self.proxy or None)
+                logger.info("$MAGENTAМагазин (Shop API) подключён.")
+        except Exception:
+            logger.debug("TRACEBACK", exc_info=True)
+
         self.runner: FunPayAPI.Runner | None = None
         self.telegram: tg_bot.bot.TGBot | None = None
 

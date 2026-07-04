@@ -173,8 +173,67 @@ def test_db():
     check("get_undelivered без лота -> все", len(db.get_undelivered_keys()) == 2)
 
 
+class _FakeShop:
+    """Мок магазина для sync_prices: position_id -> price; errors -> позиции, которые бросают ShopAPIError."""
+    def __init__(self, prices, errors=()):
+        self.prices = dict(prices)
+        self.errors = set(errors)
+
+    def get_position(self, position_id):
+        if position_id in self.errors:
+            raise ShopAPIError(500, "boom", "err")
+        return {"id": position_id, "price": self.prices.get(position_id)}
+
+
+class _FakeV:
+    def __init__(self, db, shop):
+        self.db = db
+        self.shop = shop
+
+
+def test_sync():
+    print("\n=== shop_sync.sync_prices (Часть B, мок магазина) ===")
+    from Utils import shop_sync
+    db = fresh_db("vtx_test_shopsync.db")
+
+    # лот 100 -> позиция 67 (0.001), СТРОКА ДЕМПИНГА есть -> цена запишется
+    db.set_shop_restock(100, position_id=67)
+    db.add_dumping_lot(100)
+    # лот 200 -> позиция 68 (5.5), строки демпинга НЕТ -> пропуск (писать некуда)
+    db.set_shop_restock(200, position_id=68)
+    # лот 300 -> ресток без позиции -> не в list_shop_mapped
+    db.set_shop_restock(300, restock_enabled=1)
+
+    shop = _FakeShop({67: 0.001, 68: 5.5})
+    v = _FakeV(db, shop)
+
+    updated = shop_sync.sync_prices(v)
+    check("sync: обновлён 1 лот (со строкой демпинга)", updated == 1)
+    check("sync: product_price записан из магазина", db.get_dumping_lot(100)["product_price"] == "0.001")
+    check("sync: лот без строки демпинга пропущен", db.get_dumping_lot(200) is None)
+    check("sync: незамапленный лот не трогается", db.get_dumping_lot(300) is None)
+
+    # идемпотентность (epsilon): та же цена -> 0 обновлений
+    check("sync: цена не изменилась -> 0 обновлений", shop_sync.sync_prices(v) == 0)
+
+    # изменилась цена магазина -> перезапись
+    shop.prices[67] = 0.002
+    check("sync: новая цена -> обновление", shop_sync.sync_prices(v) == 1)
+    check("sync: product_price обновлён", db.get_dumping_lot(100)["product_price"] == "0.002")
+
+    # ошибка позиции не роняет проход
+    db.set_shop_restock(400, position_id=99)
+    db.add_dumping_lot(400)
+    check("sync: ошибка позиции не роняет проход", shop_sync.sync_prices(_FakeV(db, _FakeShop({67: 0.002}, errors=[99]))) == 0)
+
+    # нулевая/битая цена пропускается (защита от обвала порога)
+    check("sync: нулевая цена пропущена", shop_sync.sync_prices(_FakeV(db, _FakeShop({67: 0}))) == 0)
+    check("sync: цена после нулевой не затёрта", db.get_dumping_lot(100)["product_price"] == "0.002")
+
+
 if __name__ == "__main__":
     test_client()
     test_db()
+    test_sync()
     print("\n" + ("ВСЕ ТЕСТЫ ПРОЙДЕНЫ ✅" if not FAILS else f"ПРОВАЛЫ ({len(FAILS)}): {FAILS}"))
     sys.exit(1 if FAILS else 0)

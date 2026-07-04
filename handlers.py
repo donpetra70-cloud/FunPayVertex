@@ -855,6 +855,15 @@ def start_health_monitor(v: Vertex, *args):
     Thread(target=health.health_loop, args=(v,), daemon=True).start()
 
 
+def start_shop_sync_handler(v: Vertex, *args):
+    """
+    Запускает синхронизацию с магазином (Фаза 3, Часть B — порог цены демпера). No-op, если
+    [Shop] выключен или клиент магазина не сконструирован. Покупок/записи в FunPay не делает.
+    """
+    from Utils.shop_sync import start_shop_sync
+    start_shop_sync(v)
+
+
 BIND_TO_INIT_MESSAGE = [save_init_chats_handler]
 
 BIND_TO_LAST_CHAT_MESSAGE_CHANGED = [old_log_msg_handler,
@@ -888,4 +897,4 @@ BIND_TO_ORDER_STATUS_CHANGED = [send_thank_u_message_handler, send_order_confirm
 
 BIND_TO_POST_DELIVERY = [send_delivery_notification_handler]
 
-BIND_TO_POST_START = [send_bot_started_notification_handler, init_sheet, start_order_tracking, start_health_monitor]
+BIND_TO_POST_START = [send_bot_started_notification_handler, init_sheet, start_order_tracking, start_health_monitor, start_shop_sync_handler]

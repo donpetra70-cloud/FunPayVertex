@@ -29,6 +29,8 @@ STREAK_LIMIT = 3
 ALERT_THROTTLE = 6 * 3600
 # Демпер считаем живым, если его heartbeat в meta не старше N секунд (цикл демпера ~40с, берём с запасом).
 DUMPER_STALE_AFTER = 15 * 60
+# Синк магазина считаем живым, если его heartbeat не старше N секунд (цикл ~8 мин, берём с запасом).
+SHOP_STALE_AFTER = 30 * 60
 
 _last_alert_ts: dict[str, float] = {}
 
@@ -111,6 +113,22 @@ def _check_dumper_heartbeat(v) -> None:
         logger.debug("TRACEBACK", exc_info=True)
 
 
+def _check_shop_heartbeat(v) -> None:
+    """Синк с магазином (Фаза 3) пишет heartbeat в meta каждый цикл. Если [Shop] включён, а heartbeat
+    устарел — цикл синка, вероятно, встал (цены/ресток не обновляются)."""
+    try:
+        if not v.MAIN_CFG["Shop"].getboolean("enabled"):
+            return
+        hb = _meta_get_int(v, "shop_sync_heartbeat_ts", 0)
+        if hb and (time.time() - hb) > SHOP_STALE_AFTER:
+            mins = int((time.time() - hb) / 60)
+            _alert(v, "shop_stale",
+                   f"Синхронизация с магазином включена, но цикл молчит {mins} мин (нет свежего heartbeat "
+                   "в БД). Вероятно, синк встал — цены/ресток не обновляются.")
+    except Exception:
+        logger.debug("TRACEBACK", exc_info=True)
+
+
 def _check_order_stream(v, acc) -> None:
     """Канарейка списка заказов — самое важное. get_sells() при сломанном селекторе строки a.tc-item
     возвращает (None, []) = неотличимо от «заказов нет». Кросс-проверка: бейдж active_sales > 0, но
@@ -154,6 +172,7 @@ def health_check(v) -> None:
     _check_currency(v, acc)
     _check_categories(v, acc)
     _check_dumper_heartbeat(v)
+    _check_shop_heartbeat(v)
     _check_order_stream(v, acc)   # делает 1 сетевой запрос — последним
 
 

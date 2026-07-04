@@ -399,8 +399,14 @@ class Database:
             return conn.execute("SELECT * FROM shop_restock WHERE lot_id = ?;",
                                 (int(lot_id),)).fetchone()
 
+    def list_shop_mapped(self) -> list[sqlite3.Row]:
+        """Лоты с привязанной позицией магазина (для синка цены — Часть B, независимо от тумблера рестока)."""
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT * FROM shop_restock WHERE position_id IS NOT NULL ORDER BY lot_id;").fetchall()
+
     def list_shop_restock_enabled(self) -> list[sqlite3.Row]:
-        """Лоты с включённым рестоком И привязанной позицией магазина (для будущего цикла опроса)."""
+        """Лоты с включённым рестоком И привязанной позицией магазина (для будущего цикла авто-рестока)."""
         with self._connect() as conn:
             return conn.execute(
                 "SELECT * FROM shop_restock WHERE restock_enabled = 1 AND position_id IS NOT NULL "
