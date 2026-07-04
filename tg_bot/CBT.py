@@ -722,16 +722,6 @@ DELETE_AUTO_DUMPING_LOT = "79"
 Callback для удаления лота с авто-демпингом.
 """
 
-ADUMP_TOGGLE_FAKE_PRICE = "ad.1"
-"""
-Callback для переключения статуса фейковой цены авто-демпинга.
-"""
-
-ADUMP_EDIT_LOT_REAL_PRICE = "ad.2"
-"""
-Callback для изменения реальной цены лота авто-демпинга.
-"""
-
 ADVANCED_GREETINGS_LOTS = "80"
 """
 Callback для открытия списка лотов с продвинутыми приветствиями.

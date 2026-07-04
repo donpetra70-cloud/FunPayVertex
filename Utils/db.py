@@ -207,14 +207,6 @@ class Database:
                 (status, str(order_id)),
             )
 
-    def set_order_date(self, order_id: str, order_date: str, order_time: str) -> None:
-        """Правит дату/время заказа (не меняя synced): для починки дат, записанных старым кодом."""
-        with self._write_lock, self._connect() as conn:
-            conn.execute(
-                "UPDATE orders SET order_date = ?, order_time = ? WHERE order_id = ?;",
-                (order_date, order_time, str(order_id)),
-            )
-
     def set_order_lot(self, order_id: str, lot_id: int | None, lot_title: str | None) -> None:
         with self._write_lock, self._connect() as conn:
             conn.execute(
@@ -228,18 +220,6 @@ class Database:
                 "SELECT * FROM orders WHERE synced = 0 ORDER BY created_at LIMIT ?;",
                 (limit,),
             ).fetchall()
-
-    def mark_stub_orders_synced(self) -> int:
-        """
-        Помечает synced=1 у заказов-заглушек (без данных: description IS NULL), чтобы они
-        не выгружались в таблицу пустыми строками. Заглушки создаёт seed_from_sheet как маркеры
-        «этот заказ уже в таблице» — писать их не нужно. Возвращает число затронутых строк.
-        """
-        with self._write_lock, self._connect() as conn:
-            cur = conn.execute(
-                "UPDATE orders SET synced = 1 WHERE synced = 0 AND description IS NULL;"
-            )
-            return cur.rowcount
 
     def mark_synced(self, order_id: str) -> None:
         now = datetime.now().isoformat(timespec="seconds")

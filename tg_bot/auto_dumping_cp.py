@@ -571,64 +571,6 @@ def init_auto_dumping_cp(vtx: Vertex, *args):
         vtx.save_config(vtx.ADUMP_CFG, "configs/auto_dumping.cfg")
         bot.send_message(m.chat.id, "Маржа изменена")
         tg.clear_state(m.chat.id, m.from_user.id, True)
-        
-        
-    def toggle_fake_price(c: CallbackQuery):
-        """
-        Включает/выключает фейковую цену.
-        """
-        lot_id = c.data.split(":")[1]
-        fake_price = vtx.ADUMP_CFG.getint(lot_id, "fakePrice") if ("fakePrice" in vtx.ADUMP_CFG[lot_id]) else 0
-        fake_price = "0" if fake_price else "1"
-        vtx.ADUMP_CFG.set(lot_id, "fakePrice", fake_price)
-        vtx.save_config(vtx.ADUMP_CFG, "configs/auto_dumping.cfg")
-        message_data = lot_panel(vtx, lot_id)
-        message_data["chat_id"] = c.message.chat.id
-        message_data["message_id"] = c.message.id
-        bot.edit_message_text(**message_data)
-        logger.info(_("adump_fake_price_changed", lot_id, fake_price))
-        
-    
-    def act_edit_real_price(c: CallbackQuery):
-        """
-        Открывает меню изменения реальной цены.
-        """
-        lot_id = c.data.split(":")[1]
-        bot_m = bot.send_message(c.message.chat.id, f"<b>📝 Введи новую реальную цену в USD:</b>\nДля сброса введи <code>-</code>", reply_markup=skb.CLEAR_STATE_BTN())
-        bot.answer_callback_query(c.id)
-        tg.set_state(c.message.chat.id, bot_m.id, c.from_user.id, CBT.ADUMP_EDIT_LOT_REAL_PRICE, {"lot_id": lot_id, "mid": bot_m.id})
-    
-    
-    def edit_real_price(m: Message):
-        """
-        Изменяет реальную цену лота.
-        """
-        state = tg.get_state(m.chat.id, m.from_user.id)
-        bot.edit_message_reply_markup(m.chat.id, state['data']['mid'])
-        lot_id = state["data"]["lot_id"]
-        price = m.text.replace(",", ".")
-        
-        if price == "-":
-            price = ""
-        else:
-            try:
-                price = float(price)
-            except ValueError:
-                bot_m = bot.send_message(m.chat.id, f"<b>❌ Цена должна быть числом, попробуй ещё раз:</b>", reply_markup=skb.CLEAR_STATE_BTN())
-                return tg.set_state(m.chat.id, bot_m.message_id, m.from_user.id, CBT.ADUMP_EDIT_LOT_REAL_PRICE, {"lot_id": lot_id, "mid": bot_m.message_id})
-            
-            if price <= 0:
-                bot_m = bot.send_message(m.chat.id, f"<b>❌ Цена должна больше нуля, попробуй ещё раз:</b>", reply_markup=skb.CLEAR_STATE_BTN())
-                return tg.set_state(m.chat.id, bot_m.message_id, m.from_user.id, CBT.ADUMP_EDIT_LOT_REAL_PRICE, {"lot_id": lot_id, "mid": bot_m.message_id})
-            price = str(price)
-        
-        vtx.ADUMP_CFG.set(lot_id, "realPrice", price)
-        vtx.save_config(vtx.ADUMP_CFG, "configs/auto_dumping.cfg")
-        message_data = lot_panel(vtx, lot_id)
-        message_data["chat_id"] = m.chat.id
-        bot.send_message(**message_data)
-        tg.clear_state(m.chat.id, m.from_user.id)
-    
 
     tg.cbq_handler(add_lot_act, lambda c: c.data.startswith(f"{CBT.ADD_ADUMP_LOT}:"))
     tg.cbq_handler(update_fp_lots_list, lambda c: c.data.startswith(f"{CBT.UPDATE_ADUMP_FUNPAY_LOTS}:"))

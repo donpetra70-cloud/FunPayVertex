@@ -577,8 +577,6 @@ desc_adump_fp_lot_list = "Это список лотов с твоего про�
                       "Последнее сканирование: {}"
 adump_only_online_changed = "Только продавцы онлайн для лота $YELLOW{}$RESET изменено на $YELLOW{}$RESET."
 adump_only_autodelivery_changed = "Только лоты с авто-выдачей для лота $YELLOW{}$RESET изменено на $YELLOW{}$RESET."
-gs_toggle_fake_price = "{} Фейковая цена"
-adump_fake_price_changed = "Фейковая цена для лота $YELLOW{}$RESET изменена на $YELLOW{}$RESET."
 
 
 # Продвинутое приветствие
