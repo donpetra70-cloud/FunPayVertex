@@ -64,8 +64,8 @@ class ShopClient:
                                              json=json_body, timeout=self.timeout, proxies=self.proxies)
             except requests.RequestException as exc:
                 last_exc = exc
-                logger.warning("Магазин: сетевая ошибка %s %s (попытка %s/%s): %s",
-                               method, path, attempt + 1, self.attempts, exc)
+                logger.warning(f"Магазин: сетевая ошибка {method} {path} "
+                               f"(попытка {attempt + 1}/{self.attempts}): {exc}")
                 if attempt + 1 < self.attempts:
                     time.sleep(2)
                 continue

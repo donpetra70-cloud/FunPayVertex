@@ -41,7 +41,7 @@ def _alert(v, key: str, text: str) -> None:
     if now - _last_alert_ts.get(key, 0) < ALERT_THROTTLE:
         return
     _last_alert_ts[key] = now
-    logger.warning("Здоровье парсинга: %s", text)
+    logger.warning(f"Здоровье парсинга: {text}")
     tg = getattr(v, "telegram", None)
     if not tg:
         return
@@ -179,7 +179,7 @@ def health_check(v) -> None:
 def health_loop(v) -> None:
     """Фоновый демон-цикл. Останавливается при смене run_id (перезапуск вертекса), как process_events."""
     instance_id = getattr(v, "run_id", 0)
-    logger.info("$CYANМониторинг здоровья парсинга запущен (интервал %sс).", CHECK_INTERVAL)
+    logger.info(f"$CYANМониторинг здоровья парсинга запущен (интервал {CHECK_INTERVAL}с).")
     time.sleep(60)   # дать боту прогрузить аккаунт/категории/первый get_sells
     while True:
         if getattr(v, "run_id", 0) != instance_id:

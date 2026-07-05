@@ -41,7 +41,7 @@ def _poll_interval(v) -> int:
 def shop_sync_loop(v) -> None:
     """Фоновый демон. Останавливается при смене run_id (перезапуск вертекса), как process_events."""
     instance_id = getattr(v, "run_id", 0)
-    logger.info("$CYANShop sync запущен (Часть B: порог цены, интервал %sс).", _poll_interval(v))
+    logger.info(f"$CYANShop sync запущен (Часть B: порог цены, интервал {_poll_interval(v)}с).")
     time.sleep(30)   # дать боту прогрузиться
     while True:
         if getattr(v, "run_id", 0) != instance_id:
@@ -72,7 +72,7 @@ def sync_prices(v) -> int:
             if _sync_one(v, lot_id, position_id):
                 updated += 1
         except ShopAPIError as e:
-            logger.warning("Shop: позиция %s (лот %s) не прочитана: %s", position_id, lot_id, e)
+            logger.warning(f"Shop: позиция {position_id} (лот {lot_id}) не прочитана: {e}")
         except Exception:
             logger.debug("TRACEBACK", exc_info=True)
     return updated
@@ -86,14 +86,14 @@ def _sync_one(v, lot_id, position_id) -> bool:
     except (TypeError, ValueError):
         return False
     if price <= 0:
-        logger.warning("Shop: позиция %s вернула цену %s — пропуск (защита от битой цены)", position_id, price)
+        logger.warning(f"Shop: позиция {position_id} вернула цену {price} — пропуск (защита от битой цены)")
         return False
 
     dump_row = v.db.get_dumping_lot(lot_id)
     if dump_row is None:
         # Нет строки демпинга — писать некуда и незачем: демпер обрабатывает только свои лоты и
         # авто-регистрирует лоты профиля, так что строка появится позже.
-        logger.debug("Shop: у лота %s нет строки демпинга — синк цены пропущен", lot_id)
+        logger.debug(f"Shop: у лота {lot_id} нет строки демпинга — синк цены пропущен")
         return False
 
     cur_raw = dump_row["product_price"]
@@ -105,6 +105,6 @@ def _sync_one(v, lot_id, position_id) -> bool:
         return False   # без изменений — не создаём лишних записей
 
     if v.db.set_dumping_field(lot_id, "product_price", str(price)):
-        logger.info("$MAGENTAShop: лот %s product_price %s -> %s", lot_id, cur_raw, price)
+        logger.info(f"$MAGENTAShop: лот {lot_id} product_price {cur_raw} -> {price}")
         return True
     return False
