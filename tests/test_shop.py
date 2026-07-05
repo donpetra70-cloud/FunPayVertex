@@ -204,6 +204,17 @@ def test_db():
     check("буфер по лотам изолирован", db.count_undelivered_keys(111) == 1 and db.count_undelivered_keys(999) == 1)
     check("get_undelivered без лота -> все", len(db.get_undelivered_keys()) == 2)
 
+    # --- закупочная цена ключей (для авто-цены) ---
+    db.add_shop_keys(555, 42, 70, ["C1", "C2"], unit_cost=2.9)
+    db.add_shop_keys(555, 42, 71, ["C3"], unit_cost=2.4)
+    mc, allk = db.get_stock_costs(555, ["C1", "C3"])
+    check("stock_costs: max по строкам в продаже", mc == 2.9 and allk is True)
+    mc2, allk2 = db.get_stock_costs(555, ["C3"])
+    check("stock_costs: дорогой продан -> max 2.4", mc2 == 2.4 and allk2 is True)
+    mc3, allk3 = db.get_stock_costs(555, ["C3", "UNKNOWN"])
+    check("stock_costs: неизвестная строка -> all_known False", mc3 == 2.4 and allk3 is False)
+    check("stock_costs: пустой сток -> (None, True)", db.get_stock_costs(555, []) == (None, True))
+
     # --- интенты покупок (журнал «деньги в полёте») ---
     check("count_purchase_keys по покупке", db.count_purchase_keys(7) == 3)
     iid = db.add_purchase_intent(111, 42, 5)
@@ -301,21 +312,24 @@ class _FakeShop:
 
 
 class _FakeLot:
-    """Мок LotFields: живой словарь fields + свойство active + edit_fields."""
-    def __init__(self, lot_id, secrets="", auto_delivery="on", active=True):
+    """Мок LotFields: живой словарь fields + свойства active/price + edit_fields."""
+    def __init__(self, lot_id, secrets="", auto_delivery="on", active=True, price=None):
         self.lot_id = lot_id
         self.fields = {"secrets": secrets, "auto_delivery": auto_delivery}
         self.active = active
+        self.price = price
 
     def edit_fields(self, d):
         self.fields.update(d)
 
 
 class _FakeAccount:
-    """Мок FunPay: secrets коммитятся ТОЛЬКО при успешном save_lot; get_lot_fields отдаёт свежий лот
-    (как реальный re-read страницы). Точно моделирует потерю записи при сбое save."""
-    def __init__(self, secrets_by_lot, auto_delivery=True, save_error=False, missing=()):
+    """Мок FunPay: secrets/цена коммитятся ТОЛЬКО при успешном save_lot; get_lot_fields отдаёт
+    свежий лот (как реальный re-read страницы). Точно моделирует потерю записи при сбое save."""
+    def __init__(self, secrets_by_lot, auto_delivery=True, save_error=False, missing=(),
+                 prices_by_lot=None):
         self.secrets = {int(k): v for k, v in secrets_by_lot.items()}
+        self.lot_prices = {int(k): v for k, v in (prices_by_lot or {}).items()}
         self.auto_delivery = auto_delivery
         self.save_error = save_error
         self.missing = set(int(x) for x in missing)
@@ -326,13 +340,15 @@ class _FakeAccount:
         if lid in self.missing:
             return None
         return _FakeLot(lid, secrets=self.secrets.get(lid, ""),
-                        auto_delivery="on" if self.auto_delivery else "", active=True)
+                        auto_delivery="on" if self.auto_delivery else "", active=True,
+                        price=self.lot_prices.get(lid))
 
     def save_lot(self, lot_fields):
         self.save_calls += 1
         if self.save_error:
             raise RuntimeError("save failed")
         self.secrets[int(lot_fields.lot_id)] = lot_fields.fields.get("secrets", "")
+        self.lot_prices[int(lot_fields.lot_id)] = lot_fields.price
 
 
 def _lines(s):
@@ -394,6 +410,112 @@ def test_sync():
     # нулевая/битая цена пропускается (защита от обвала порога)
     check("sync: нулевая цена пропущена", shop_sync.sync_prices(_FakeV(db, _FakeShop({67: 0}))) == 0)
     check("sync: цена после нулевой не затёрта", db.get_dumping_lot(100)["product_price"] == "0.002")
+
+
+def test_price_floor():
+    print("\n=== shop_sync: пол цены (защита от продажи в минус, лоты вне демпера) ===")
+    from Utils import shop_sync
+
+    # формула безубытка (как в демпере): закупка * наценка / 0.94, вверх до копеек
+    check("floor: 2.65 +10% -> 3.11", shop_sync._min_lot_price(2.65, "10") == 3.11)
+    check("floor: без наценки -> чистый безубыток 2.82", shop_sync._min_lot_price(2.65, "") == 2.82)
+    check("floor: наценка None -> безубыток", shop_sync._min_lot_price(2.65, None) == 2.82)
+
+    # 1) sync_prices поднимает цену лота ВНЕ демпера (enabled=0), когда она ниже безубытка
+    db = fresh_db("vtx_test_floor1.db")
+    L = 800
+    db.set_shop_restock(L, position_id=67)
+    db.add_dumping_lot(L)
+    db.set_dumping_field(L, "enabled", "0")
+    db.set_dumping_field(L, "markup", "10")
+    acc = _FakeAccount({L: "K1\nK2"}, prices_by_lot={L: 2.0})
+    tg = TG()
+    v = _FakeV(db, _FakeShop({67: 2.65}), account=acc, telegram=tg)
+    shop_sync.sync_prices(v)
+    check("floor: цена поднята до безубытка 3.11", acc.lot_prices[L] == 3.11)
+    check("floor: product_price тоже записан", db.get_dumping_lot(L)["product_price"] == "2.65")
+    check("floor: уведомление о поднятии", any("поднята" in t for _, t in tg.sent))
+    check("floor: secrets не тронуты", _lines(acc.secrets[L]) == ["K1", "K2"])
+    saves = acc.save_calls
+    shop_sync.sync_prices(v)
+    check("floor: идемпотентно (повтор без save)", acc.save_calls == saves)
+
+    # 2) лот В демпере (enabled=1) не трогаем — пол держит сам демпер
+    db = fresh_db("vtx_test_floor2.db")
+    L = 801
+    db.set_shop_restock(L, position_id=67)
+    db.add_dumping_lot(L)                       # enabled=1 по умолчанию
+    db.set_dumping_field(L, "markup", "10")
+    acc = _FakeAccount({L: ""}, prices_by_lot={L: 2.0})
+    v = _FakeV(db, _FakeShop({67: 2.65}), account=acc, telegram=TG())
+    shop_sync.sync_prices(v)
+    check("floor: демперский лот не тронут", acc.lot_prices[L] == 2.0 and acc.save_calls == 0)
+
+    # 3) АВТО-СНИЖЕНИЕ: сток пуст (всё продано), закупка ниже -> цена опускается до cost-plus
+    db = fresh_db("vtx_test_floor3.db")
+    L = 802
+    db.set_shop_restock(L, position_id=67)
+    db.add_dumping_lot(L)
+    db.set_dumping_field(L, "enabled", "0")
+    acc = _FakeAccount({L: ""}, prices_by_lot={L: 5.0})
+    tg = TG()
+    v = _FakeV(db, _FakeShop({67: 2.65}), account=acc, telegram=tg)
+    shop_sync.sync_prices(v)
+    check("автоцена: пустой сток -> цена снижена до cost-plus (2.82)", acc.lot_prices[L] == 2.82)
+    check("автоцена: уведомление о снижении", any("снижена" in t for _, t in tg.sent))
+    saves = acc.save_calls
+    shop_sync.sync_prices(v)
+    check("автоцена: снижение идемпотентно", acc.save_calls == saves)
+
+    # 3а) СТОКИ: дорогие непроданные ключи блокируют снижение, после их продажи цена опускается
+    db = fresh_db("vtx_test_floor3a.db")
+    L = 805
+    db.set_shop_restock(L, position_id=67)
+    db.add_dumping_lot(L)
+    db.set_dumping_field(L, "enabled", "0")
+    db.set_dumping_field(L, "markup", "10")
+    db.add_shop_keys(L, 67, 11, ["OLD-1", "OLD-2"], unit_cost=2.9)   # куплены по 2.9
+    db.add_shop_keys(L, 67, 12, ["NEW-1", "NEW-2"], unit_cost=2.4)   # докуплены по 2.4
+    # цена 3.40 = безубыток от 2.9 (+10%); закупка уже 2.4, но дорогие OLD ещё в продаже
+    acc = _FakeAccount({L: "OLD-1\nOLD-2\nNEW-1\nNEW-2"}, prices_by_lot={L: 3.40})
+    v = _FakeV(db, _FakeShop({67: 2.4}), account=acc, telegram=TG())
+    shop_sync.sync_prices(v)
+    check("стоки: дорогие ключи в продаже -> цена НЕ снижена", acc.lot_prices[L] == 3.40)
+    # OLD-ключи проданы (FunPay выдаёт сверху) -> в secrets только дешёвые -> снижаем
+    acc.secrets[L] = "NEW-1\nNEW-2"
+    shop_sync.sync_prices(v)
+    check("стоки: дорогие проданы -> цена снижена до cost-plus(2.4)=2.81",
+          acc.lot_prices[L] == 2.81)
+
+    # 3б) неизвестная закупка (ручной ключ) блокирует снижение, но не мешает повышению
+    db = fresh_db("vtx_test_floor3b.db")
+    L = 806
+    db.set_shop_restock(L, position_id=67)
+    db.add_dumping_lot(L)
+    db.set_dumping_field(L, "enabled", "0")
+    acc = _FakeAccount({L: "MANUAL-KEY"}, prices_by_lot={L: 5.0})
+    v = _FakeV(db, _FakeShop({67: 2.65}), account=acc, telegram=TG())
+    shop_sync.sync_prices(v)
+    check("неизвестный ключ: снижение заблокировано", acc.lot_prices[L] == 5.0)
+    acc.lot_prices[L] = 1.0    # цена ниже безубытка
+    shop_sync.sync_prices(v)
+    check("неизвестный ключ: повышение работает", acc.lot_prices[L] == 2.82)
+
+    # 4) при дозакупе цена поднимается ТЕМ ЖЕ save_lot, что дописывает ключи
+    db = fresh_db("vtx_test_floor4.db")
+    L = 803
+    db.set_shop_restock(L, position_id=67, restock_enabled=1, min_stock=3, buy_restock=2)
+    db.add_dumping_lot(L)
+    db.set_dumping_field(L, "enabled", "0")
+    db.set_dumping_field(L, "markup", "10")
+    acc = _FakeAccount({L: ""}, prices_by_lot={L: 2.0})
+    tg = TG()
+    v = _FakeV(db, _FakeShop({67: 2.65}), account=acc, telegram=tg)
+    shop_sync.restock_lots(v)
+    check("floor@restock: ключи дописаны", len(_lines(acc.secrets[L])) == 2)
+    check("floor@restock: цена поднята в том же save", acc.lot_prices[L] == 3.11)
+    check("floor@restock: уведомление о поднятии при дозакупе",
+          any("дозакупе" in t for _, t in tg.sent))
 
 
 def test_panel():
@@ -475,6 +597,8 @@ def test_restock():
     check("restock: save_lot вызван", acc.save_calls == 1)
     check("restock: достаточно ключей -> 0 покупок", shop_sync.restock_lots(v) == 0)
     check("restock: save_lot больше не вызывался", acc.save_calls == 1)
+    mc, allk = db.get_stock_costs(L, _lines(acc.secrets[L]))
+    check("restock: закупка ключей записана (unit_cost=0.001)", allk and mc == 0.001)
 
     # 2) нехватка баланса -> алерт про баланс, не покупает, привязка сохранена
     db = fresh_db("vtx_test_restock2.db")
@@ -687,6 +811,7 @@ if __name__ == "__main__":
     test_client()
     test_db()
     test_sync()
+    test_price_floor()
     test_panel()
     test_restock()
     print("\n" + ("ВСЕ ТЕСТЫ ПРОЙДЕНЫ ✅" if not FAILS else f"ПРОВАЛЫ ({len(FAILS)}): {FAILS}"))

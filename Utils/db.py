@@ -180,7 +180,8 @@ class Database:
                     purchase_id INTEGER,
                     code        TEXT,
                     created_at  TEXT,
-                    delivered   INTEGER DEFAULT 0
+                    delivered   INTEGER DEFAULT 0,
+                    unit_cost   REAL
                 );
                 CREATE INDEX IF NOT EXISTS idx_shop_keys_pending ON shop_keys(lot_id, delivered);
 
@@ -225,6 +226,11 @@ class Database:
                 conn.execute("DROP TABLE lot_locks;")
                 conn.execute("CREATE TABLE lot_locks (lot_id INTEGER PRIMARY KEY, owner TEXT, "
                              "expires_ts INTEGER);")
+            # shop_keys.unit_cost (закупочная цена ключа) появилась позже — мягкая миграция.
+            # У старых ключей закупка останется NULL: авто-снижение цены они блокируют (безопасно).
+            kcols = {r["name"] for r in conn.execute("PRAGMA table_info(shop_keys);")}
+            if kcols and "unit_cost" not in kcols:
+                conn.execute("ALTER TABLE shop_keys ADD COLUMN unit_cost REAL;")
             # Засеваем историю названий текущим реестром (разово безвредно: INSERT OR IGNORE).
             conn.execute("INSERT OR IGNORE INTO lot_titles(lot_id, title, last_seen) "
                          "SELECT lot_id, title, updated_at FROM lots WHERE title IS NOT NULL;")
@@ -533,20 +539,48 @@ class Database:
             return cur.rowcount > 0
 
     # ---------------------------------------- Фаза 3: shop_keys (буфер ключей)
-    def add_shop_keys(self, lot_id, position_id, purchase_id, codes: Iterable[str]) -> int:
-        """Кладёт купленные коды в буфер (delivered=0). Возвращает число сохранённых непустых кодов."""
+    def add_shop_keys(self, lot_id, position_id, purchase_id, codes: Iterable[str],
+                      unit_cost=None) -> int:
+        """Кладёт купленные коды в буфер (delivered=0). unit_cost — закупочная цена ЗА ключ
+        (для авто-цены: снижать продажу можно, только когда дорогие ключи распроданы).
+        Возвращает число сохранённых непустых кодов."""
         codes = [str(c).strip() for c in codes if c is not None and str(c).strip()]
         if not codes:
             return 0
         now = _now()
         pid = int(position_id) if position_id is not None else None
         buy = int(purchase_id) if purchase_id is not None else None
-        rows = [(int(lot_id), pid, buy, c, now) for c in codes]
+        try:
+            cost = float(unit_cost) if unit_cost is not None else None
+        except (TypeError, ValueError):
+            cost = None
+        rows = [(int(lot_id), pid, buy, c, now, cost) for c in codes]
         with self._write_lock, self._connect() as conn:
             conn.executemany(
-                "INSERT INTO shop_keys(lot_id, position_id, purchase_id, code, created_at, delivered) "
-                "VALUES (?, ?, ?, ?, ?, 0);", rows)
+                "INSERT INTO shop_keys(lot_id, position_id, purchase_id, code, created_at, delivered, "
+                "unit_cost) VALUES (?, ?, ?, ?, ?, 0, ?);", rows)
         return len(codes)
+
+    def get_stock_costs(self, lot_id, codes: Iterable[str]) -> tuple[float | None, bool]:
+        """Закупочные цены ключей, которые сейчас в продаже (по строкам secrets лота).
+        -> (максимальная ИЗВЕСТНАЯ закупка или None, известна ли закупка ВСЕХ строк).
+        Строки с неизвестной закупкой (ручные / купленные до появления unit_cost) должны
+        блокировать авто-СНИЖЕНИЕ цены — среди них может быть дорогой ключ."""
+        uniq = list(dict.fromkeys(str(c) for c in codes if str(c).strip()))
+        if not uniq:
+            return None, True
+        known: dict[str, float] = {}
+        with self._connect() as conn:
+            for i in range(0, len(uniq), 500):
+                chunk = uniq[i:i + 500]
+                marks = ",".join("?" * len(chunk))
+                for row in conn.execute(
+                        f"SELECT code, MAX(unit_cost) AS c FROM shop_keys "
+                        f"WHERE lot_id = ? AND code IN ({marks}) AND unit_cost IS NOT NULL "
+                        f"GROUP BY code;", [int(lot_id)] + chunk):
+                    known[row["code"]] = float(row["c"])
+        max_cost = max(known.values()) if known else None
+        return max_cost, all(c in known for c in uniq)
 
     def get_undelivered_keys(self, lot_id=None) -> list[sqlite3.Row]:
         with self._connect() as conn:
