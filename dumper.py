@@ -161,10 +161,21 @@ def dumping_loop(vertex: Vertex):
     Запускает бесконечный цикл авто-демпинга.
     """
     logger.info(f"{Fore.CYAN}Dumping loop started{Style.RESET_ALL}")
-    sleep_time = 40
+    sleep_time, lot_delay = 90, 1.0
     while True:
         try:
             update_configs(vertex)
+
+            # Темп демпера — из _main.cfg [Other], перечитывается каждый проход (правится без
+            # рестарта). Демпер — главный источник запросов к FunPay: медленнее темп = меньше 429.
+            try:
+                sleep_time = max(10, int(float(vertex.MAIN_CFG["Other"].get("dumperInterval", 90))))
+            except (TypeError, ValueError):
+                sleep_time = 90
+            try:
+                lot_delay = max(0.0, float(vertex.MAIN_CFG["Other"].get("dumperLotDelay", 1.0)))
+            except (TypeError, ValueError):
+                lot_delay = 1.0
 
             # Heartbeat: основной бот читает его из meta и алертит, если демпер молчит (см. Utils/health.py).
             # Пишем каждый проход, до проверки paused/enabled — сигнал «процесс демпера жив», а не «демпит».
@@ -235,7 +246,7 @@ def dumping_loop(vertex: Vertex):
                             logger.info(f"{Fore.GREEN}Dumped: {Fore.YELLOW}{note}{Fore.GREEN}.{Style.RESET_ALL}")
                         else:
                             logger.info(f"{Fore.RED}Not dumped: {Fore.YELLOW}{note}{Fore.RED}.{Style.RESET_ALL}")
-                        time.sleep(0.4)
+                        time.sleep(lot_delay)
                 except configparser.NoSectionError:
                     continue
 

@@ -160,7 +160,9 @@ def load_main_config(config_path: str):
         "Other": {
             "watermark": "any+empty",
             "requestsDelay": [str(i) for i in range(1, 101)],
-            "language": ["ru", "eng"]
+            "language": ["ru", "eng"],
+            "dumperInterval": "any",     # пауза демпера между проходами, сек (анти-429)
+            "dumperLotDelay": "any",     # пауза демпера между лотами, сек (анти-429)
         }
     }
 
@@ -175,6 +177,13 @@ def load_main_config(config_path: str):
         if _k not in config["Shop"]:
             config.set("Shop", _k, _dv)
             _shop_changed = True
+    # Темп демпера (анти-429): для старых конфигов досоздаём ключи с дефолтами.
+    # Демпер перечитывает [Other] каждый проход — значения можно менять без рестарта.
+    if "Other" in config.sections():
+        for _k, _dv in (("dumperInterval", "90"), ("dumperLotDelay", "1.0")):
+            if _k not in config["Other"]:
+                config.set("Other", _k, _dv)
+                _shop_changed = True
     if _shop_changed:
         with open(config_path, "w", encoding="utf-8") as f:
             config.write(f)
