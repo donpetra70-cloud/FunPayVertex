@@ -1475,9 +1475,12 @@ class Account:
 
         response = self.method("post", "lots/offerSave", headers, fields, raise_not_200=True)
         json_response = response.json()
+        # Диагностика «тихих отказов»: FunPay может вернуть успех (url, без error), но не применить
+        # форму — по этому логу видно, что именно он ответил на конкретный save.
+        logger.debug(f"Ответ FunPay (offerSave, лот {lot_fields.lot_id}): {json_response}")
         if json_response.get("error"):
             raise exceptions.LotSavingError(response, json_response.get("error"), lot_fields.lot_id)
-        
+
         subcategory_type, subcategory_id = json_response['url'].split("/")[3:5]
         return self.get_subcategory(
             enums.SubCategoryTypes.COMMON if subcategory_type == "lots" else enums.SubCategoryTypes.CURRENCY,

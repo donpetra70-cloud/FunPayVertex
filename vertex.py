@@ -365,9 +365,16 @@ class Vertex(object):
                 next_call = saved_time if saved_time < next_call else next_call
                 continue
 
-            # В любом другом случае пытаемся поднять лоты всех категорий, относящихся к игре
+            # В любом другом случае пытаемся поднять лоты всех категорий, относящихся к игре.
+            # Пауза между попытками — [Other] raiseDelay (дефолт 10с): после рестарта таймеры всех
+            # категорий пустые, и очередь поднятий без паузы давала шторм 429; сами поднятия
+            # происходят раз в 1-4 часа, так что задержка на результат не влияет.
             try:
-                time.sleep(0.5)
+                try:
+                    raise_delay = max(0.5, float(self.MAIN_CFG["Other"].get("raiseDelay", 10)))
+                except (TypeError, ValueError):
+                    raise_delay = 10.0
+                time.sleep(raise_delay)
                 self.account.raise_lots(subcat.category.id)
             except FunPayAPI.exceptions.RaiseError as e:
                 if e.wait_time is not None:

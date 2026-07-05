@@ -312,10 +312,14 @@ class _FakeShop:
 
 
 class _FakeLot:
-    """Мок LotFields: живой словарь fields + свойства active/price + edit_fields."""
-    def __init__(self, lot_id, secrets="", auto_delivery="on", active=True, price=None):
+    """Мок LotFields: живой словарь fields + свойства active/price + edit_fields.
+    offer_id/csrf_token — как в реальной полной форме offerEdit (страховка _fields_complete)."""
+    def __init__(self, lot_id, secrets="", auto_delivery="on", active=True, price=None,
+                 complete_form=True):
         self.lot_id = lot_id
         self.fields = {"secrets": secrets, "auto_delivery": auto_delivery}
+        if complete_form:
+            self.fields.update({"offer_id": str(lot_id), "csrf_token": "tok"})
         self.active = active
         self.price = price
 
@@ -327,11 +331,13 @@ class _FakeAccount:
     """Мок FunPay: secrets/цена коммитятся ТОЛЬКО при успешном save_lot; get_lot_fields отдаёт
     свежий лот (как реальный re-read страницы). Точно моделирует потерю записи при сбое save."""
     def __init__(self, secrets_by_lot, auto_delivery=True, save_error=False, missing=(),
-                 prices_by_lot=None):
+                 prices_by_lot=None, silent_drop=False, broken_form=False):
         self.secrets = {int(k): v for k, v in secrets_by_lot.items()}
         self.lot_prices = {int(k): v for k, v in (prices_by_lot or {}).items()}
         self.auto_delivery = auto_delivery
         self.save_error = save_error
+        self.silent_drop = silent_drop   # FunPay «принял» save (без ошибки), но НЕ применил форму
+        self.broken_form = broken_form   # страница формы отдалась урезанной (без offer_id/csrf)
         self.missing = set(int(x) for x in missing)
         self.save_calls = 0
 
@@ -341,12 +347,14 @@ class _FakeAccount:
             return None
         return _FakeLot(lid, secrets=self.secrets.get(lid, ""),
                         auto_delivery="on" if self.auto_delivery else "", active=True,
-                        price=self.lot_prices.get(lid))
+                        price=self.lot_prices.get(lid), complete_form=not self.broken_form)
 
     def save_lot(self, lot_fields):
         self.save_calls += 1
         if self.save_error:
             raise RuntimeError("save failed")
+        if self.silent_drop:
+            return   # «успех» без применения — как реальный тихий отказ FunPay
         self.secrets[int(lot_fields.lot_id)] = lot_fields.fields.get("secrets", "")
         self.lot_prices[int(lot_fields.lot_id)] = lot_fields.price
 
@@ -773,6 +781,44 @@ def test_restock():
     check("гонка: проданный ключ НЕ воскрешён", "OLD-1" not in final)
     check("гонка: остаток на месте + 2 новых (итого 3)",
           final and final[0] == "OLD-2" and len(final) == 3)
+
+    # 12а) ТИХИЙ ОТКАЗ FunPay: save_lot вернул «успех», но форма не применилась -> самопроверка
+    #      ловит это, ключи НЕ помечаются выданными, алерт; после «выздоровления» — досыл
+    db = fresh_db("vtx_test_restock12a.db")
+    L = 712
+    db.set_shop_restock(L, position_id=67, restock_enabled=1, min_stock=3, buy_restock=5)
+    acc = _FakeAccount({L: ""}, silent_drop=True)
+    shop = _FakeShop({67: 0.001})
+    tg = TG()
+    v = _FakeV(db, shop, account=acc, telegram=tg)
+    shop_sync.restock_lots(v)
+    check("тихий отказ: ключи НЕ помечены выданными", db.count_undelivered_keys(L) == 5)
+    check("тихий отказ: алерт о непроверенной записи",
+          any("не записались" in t.lower() for _, t in tg.sent))
+    check("тихий отказ: покупка не повторяется при досыле", shop.charges == 1)
+    acc.silent_drop = False
+    shop_sync.restock_lots(v)   # досыл из буфера, без новой покупки
+    check("тихий отказ: после восстановления ключи дописаны и проверены",
+          len(_lines(acc.secrets[L])) == 5 and db.count_undelivered_keys(L) == 0)
+    check("тихий отказ: денег списано по-прежнему один раз", shop.charges == 1)
+
+    # 12б) урезанная форма (нет offer_id/csrf, напр. под 429): запись отложена — иначе offerSave
+    #      создал бы ЛОТ-ДУБЛИКАТ; после нормальной формы — досыл без повторной покупки
+    db = fresh_db("vtx_test_restock12b.db")
+    L = 715
+    db.set_shop_restock(L, position_id=67, restock_enabled=1, min_stock=3, buy_restock=5)
+    acc = _FakeAccount({L: ""}, broken_form=True)
+    shop = _FakeShop({67: 0.001})
+    tg = TG()
+    v = _FakeV(db, shop, account=acc, telegram=tg)
+    shop_sync.restock_lots(v)
+    check("урезанная форма: save НЕ вызывался (нет дубликата)", acc.save_calls == 0)
+    check("урезанная форма: ключи в буфере", db.count_undelivered_keys(L) == 5)
+    check("урезанная форма: алерт", any("offer_id" in t for _, t in tg.sent))
+    acc.broken_form = False
+    shop_sync.restock_lots(v)
+    check("урезанная форма: после нормальной формы досыл без повторной покупки",
+          len(_lines(acc.secrets[L])) == 5 and shop.charges == 1)
 
     # 13) шлюз вернул 5xx ПОСЛЕ того, как бэкенд провёл покупку: НЕ считаем «точно не прошла» —
     #     интент остаётся открыт, сверка добирает без повторного списания

@@ -129,6 +129,8 @@ def _sync_one(v, lot_id, position_id) -> bool:
     # product_price.
     if not dump_row["enabled"]:
         changed = _enforce_autoprice(v, lot_id, price, dump_row) or changed
+    else:
+        logger.debug(f"Shop: лот {lot_id} в демпере (enabled=1) — авто-цена пропущена, цену водит демпер")
     return changed
 
 
@@ -147,6 +149,8 @@ def _enforce_autoprice(v, lot_id, shop_price: float, dump_row) -> bool:
         lot = acc.get_lot_fields(int(lot_id))
         if lot is None or lot.active is False:
             return False   # неактивный не продаётся — цену выставит ресток при реактивации
+        if not _fields_complete(lot):
+            return False   # урезанная форма -> save создал бы лот-дубликат; подождём следующего прохода
         cur = getattr(lot, "price", None)
         if cur is None:
             return False
@@ -169,7 +173,16 @@ def _enforce_autoprice(v, lot_id, shop_price: float, dump_row) -> bool:
 
         # 2) Снижение вслед за подешевевшей закупкой: только когда дорогой сток распродан.
         target = _min_lot_price(shop_price, markup)
-        if cur > target + 1e-9 and all_known and (max_cost is None or max_cost <= shop_price + 1e-9):
+        if cur > target + 1e-9:
+            if not all_known:
+                logger.info(f"Shop: лот {lot_id} НЕ снижаю {cur} -> {target}: в продаже есть "
+                            "строки с неизвестной закупкой (ручные/старые ключи) — распродайте "
+                            "или удалите их из лота")
+                return False
+            if max_cost is not None and max_cost > shop_price + 1e-9:
+                logger.info(f"Shop: лот {lot_id} НЕ снижаю {cur} -> {target}: непроданные ключи "
+                            f"куплены дороже текущей закупки ({max_cost} > {shop_price})")
+                return False
             lot.price = target
             acc.save_lot(lot)
             logger.info(f"$MAGENTAShop: лот {lot_id} снижен вслед за закупкой {cur} -> {target} "
@@ -233,6 +246,14 @@ def _notify_ok(v, text: str) -> None:
 
 def _secrets_lines(text) -> list[str]:
     return [s for s in (text or "").split("\n") if s.strip()]
+
+
+def _fields_complete(lot_fields) -> bool:
+    """Страховка перед save_lot: если страница формы отдалась урезанной (например, под 429),
+    в полях может не быть offer_id/csrf_token — тогда FunPay примет POST как СОЗДАНИЕ НОВОГО
+    лота («успех» + url), а целевой лот не изменится. С неполной формой не сохраняем."""
+    f = getattr(lot_fields, "fields", {}) or {}
+    return bool(f.get("offer_id")) and bool(f.get("csrf_token"))
 
 
 def restock_lots(v) -> int:
@@ -537,6 +558,12 @@ def _flush_buffer(v, lot_id, lot_fields) -> bool:
         db.mark_shop_keys_delivered(to_mark)
         return False
 
+    if not _fields_complete(lot_fields):
+        _alert(v, f"badform_{lot_id}",
+               f"Форма лота <code>{lot_id}</code> отдалась неполной (нет offer_id/csrf) — запись "
+               "отложена, чтобы не создать лот-дубликат. Повторю в следующем цикле.")
+        return False
+
     lot_fields.edit_fields({"secrets": "\n".join(current + to_append)})
     lot_fields.active = True                 # есть ключи -> лот должен продаваться
     try:
@@ -548,7 +575,31 @@ def _flush_buffer(v, lot_id, lot_fields) -> bool:
                "повторю в следующем цикле.")
         return False
 
+    # САМОПРОВЕРКА: FunPay может принять offerSave («успех», url) и МОЛЧА не применить форму
+    # (наблюдалось живьём). Перечитываем лот и сверяем, что ключи реально записались; только
+    # после этого помечаем выданными. Не записались/не проверилось -> ключи остаются в буфере,
+    # следующий цикл дедупнет против secrets и допишет без задвоения.
+    try:
+        chk = acc.get_lot_fields(int(lot_id))
+    except Exception:
+        chk = None
+    if chk is None:
+        logger.warning(f"Ресток: лот {lot_id} не перечитался после записи — ключи в буфере до проверки")
+        return False
+    written = set(_secrets_lines(chk.fields.get("secrets", "")))
+    missing = [c for c in to_append if c not in written]
+    if missing:
+        _alert(v, f"verifyfail_{lot_id}",
+               f"⚠️ FunPay ответил «успех», но ключи НЕ записались в лот <code>{lot_id}</code> "
+               f"(не хватает {len(missing)} из {len(to_append)}). Ключи в буфере, повторю в "
+               "следующем цикле. Если повторится — проверьте лот вручную.")
+        return False
+    if not chk.active:
+        _alert(v, f"activefail_{lot_id}",
+               f"⚠️ Ключи записались в лот <code>{lot_id}</code>, но лот остался ВЫКЛЮЧЕННЫМ "
+               "после save_lot — включите вручную и проверьте настройки лота.")
+
     db.mark_shop_keys_delivered(to_mark)
-    logger.info(f"$GREENРесток: лот {lot_id} пополнен на {len(to_append)} ключ(ей).")
+    logger.info(f"$GREENРесток: лот {lot_id} пополнен на {len(to_append)} ключ(ей) (проверено).")
     _notify_ok(v, f"Лот <code>{lot_id}</code> пополнен на <b>{len(to_append)}</b> ключ(ей) из DPGame.")
     return True
