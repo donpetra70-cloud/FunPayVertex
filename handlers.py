@@ -19,6 +19,7 @@ from tg_bot import utils, keyboards
 from Utils import vertex_tools
 from Utils import orders
 from locales.localizer import Localizer
+import threading
 from threading import Thread
 import configparser
 from datetime import datetime, timedelta
@@ -69,7 +70,9 @@ ORDER_HTML_TEMPLATE = """<a href="https://funpay.com/orders/DELITEST/" class="tc
 </a>"""
 
 
-AMOUNT_EXPRESSION = re.compile(r'\d+ шт\.')
+# «1 000 шт.» — FunPay разделяет тысячи пробелом/неразрывным пробелом; старый r'\d+ шт\.'
+# выхватывал только «000» -> int(«000»)=0 -> выдача 0 товаров при заказе >= 1000 шт.
+AMOUNT_EXPRESSION = re.compile(r'\d[\d\s]* шт\.')
 
 
 # INIT MESSAGE
@@ -257,7 +260,9 @@ def send_new_msg_notification_handler(c: Vertex, e: NewMessageEvent) -> None:
             continue
         elif message_text.startswith("!автовыдача") and len(events) < 2:
             continue
-        elif vertex_tools.is_spam(i.message.text.strip()):
+        elif i.message.text and vertex_tools.is_spam(i.message.text.strip()):
+            # i.message.text is None у картинок — без проверки .strip() ронял весь хендлер,
+            # и уведомление о новых сообщениях молча не отправлялось.
             continue
 
         if i.message.author_id == last_message_author_id and i.message.by_bot == last_by_bot:
@@ -527,7 +532,7 @@ def deliver_goods(c: Vertex, e: NewOrderEvent, *args):
         if file_name := cfg_obj.get("productsFileName"):
             if c.multidelivery_enabled and not cfg_obj.getboolean("disableMultiDelivery"):
                 amount_re = AMOUNT_EXPRESSION.findall(e.order.description)
-                amount = int(amount_re[0].split(" ")[0]) if amount_re else 1
+                amount = max(1, int(re.sub(r"\D", "", amount_re[0]))) if amount_re else 1
             products, goods_left = vertex_tools.get_products(f"storage/products/{file_name}", amount)
             delivery_text = delivery_text.replace("$product", "\n".join(products).replace("\\n", "\n"))
     except Exception as exc:
@@ -605,8 +610,19 @@ def update_lot_state(vertex: Vertex, lot: types.LotShortcut, task: int) -> bool:
 
     :return: результат выполнения.
     """
+    db = getattr(vertex, "db", None)
+    # Owner уникален на поток: update_lots_states запускается потоком на каждое событие заказа,
+    # а самоперехват замка (owner=) безопасен только для однопоточного владельца.
+    lock_owner = f"state-{threading.get_ident()}"
     attempts = 3
     while attempts:
+        # Межпроцессный замок лота: save_lot постит ВСЕ поля — без замка авто-восстановление могло
+        # сохранить старый слепок поверх записи демпера (цена) или рестока (ключи в secrets).
+        locked = bool(db) and db.acquire_lot_lock(lot.id, lock_owner, ttl=60)
+        if db and not locked:
+            attempts -= 1
+            time.sleep(2)
+            continue
         try:
             lot_fields = vertex.account.get_lot_fields(lot.id)
             if task == 1:
@@ -627,6 +643,12 @@ def update_lot_state(vertex: Vertex, lot: types.LotShortcut, task: int) -> bool:
             logger.debug("TRACEBACK", exc_info=True)
             attempts -= 1
             time.sleep(2)
+        finally:
+            if locked:
+                try:
+                    db.release_lot_lock(lot.id, lock_owner)
+                except Exception:
+                    logger.debug("TRACEBACK", exc_info=True)
     logger.error(f"Не удалось изменить состояние лота $YELLOW{lot.description}$RESET: превышено кол-во попыток.")
     return False
 

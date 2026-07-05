@@ -50,23 +50,28 @@ class ShopClient:
 
     # ------------------------------------------------------------------ core
     def _request(self, method: str, path: str, params: dict | None = None,
-                 json_body: dict | None = None) -> dict[str, Any]:
+                 json_body: dict | None = None, retry: bool = True) -> dict[str, Any]:
         """Один REST-вызов с ретраями ТОЛЬКО на сетевых сбоях. Прикладные ошибки (success=false /
         HTTP>=400) НЕ ретраятся — сразу поднимаем ShopAPIError, чтобы вызывающий мог разобрать код
-        (напр. insufficient_balance). Никаких повторов POST /purchase — чтобы не купить дважды."""
+        (напр. insufficient_balance).
+
+        retry=False — ровно одна попытка. Обязателен для POST /purchase: сетевой сбой ПОСЛЕ того,
+        как сервер уже провёл покупку (потерянный ответ), при повторе купил бы второй раз. Такие
+        покупки восстанавливает сверка по журналу интентов (shop_sync._reconcile_intents)."""
         url = f"{self.base_url}{path}"
         headers = {"X-API-Key": self.token, "Content-Type": "application/json"}
         last_exc: Exception | None = None
 
-        for attempt in range(self.attempts):
+        attempts = self.attempts if retry else 1
+        for attempt in range(attempts):
             try:
                 resp = self._session.request(method, url, headers=headers, params=params,
                                              json=json_body, timeout=self.timeout, proxies=self.proxies)
             except requests.RequestException as exc:
                 last_exc = exc
                 logger.warning(f"Магазин: сетевая ошибка {method} {path} "
-                               f"(попытка {attempt + 1}/{self.attempts}): {exc}")
-                if attempt + 1 < self.attempts:
+                               f"(попытка {attempt + 1}/{attempts}): {exc}")
+                if attempt + 1 < attempts:
                     time.sleep(2)
                 continue
 
@@ -100,11 +105,20 @@ class ShopClient:
     def purchase(self, position_id: int, quantity: int = 1) -> dict[str, Any]:
         """КУПИТЬ quantity штук позиции. ТРАТИТ баланс. Возвращает объект purchase с products: [коды].
         Может поднять ShopAPIError с code in {insufficient_products, insufficient_balance, ...}.
-        НЕ вызывается в инкременте №1 — только строительный блок для Части A."""
+        Сетевые сбои НЕ ретраятся (retry=False): потерянный ответ на уже проведённую покупку при
+        повторе списал бы деньги дважды — восстановление делает сверка интентов, не повтор."""
         data = self._request("POST", "/api/store/positions/purchase",
-                             json_body={"position_id": int(position_id), "quantity": int(quantity)})
+                             json_body={"position_id": int(position_id), "quantity": int(quantity)},
+                             retry=False)
         return data.get("purchase", {})
 
     def get_purchase(self, purchase_id: int) -> dict[str, Any]:
         """Детали покупки, включая выданные коды products: [str] — для восстановления при сбое."""
         return self._request("GET", f"/api/store/purchases/{int(purchase_id)}").get("purchase", {})
+
+    def list_purchases(self, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+        """История покупок (без кодов): id, position{id,...}, quantity, total_price, created_at.
+        Нужна сверке интентов: найти покупку, ответ на которую потерялся, и добрать её коды."""
+        data = self._request("GET", "/api/store/purchases",
+                             params={"limit": limit, "offset": offset})
+        return data.get("purchases", [])

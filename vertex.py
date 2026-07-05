@@ -491,6 +491,24 @@ class Vertex(object):
                     time.sleep(1)
             else:
                 logger.error(_("crd_msg_no_more_attempts_err", chat_id))
+                if result:
+                    # Часть сообщения уже ДОСТАВЛЕНА покупателю. Полный провал ([]) заставил бы
+                    # автовыдачу вернуть в файл в т.ч. выданные товары — один ключ продался бы
+                    # дважды. Возвращаем частичный результат + алерт владельцу на ручную проверку.
+                    total = len([e for e in entities if not isinstance(e, float)])
+                    logger.error(f"Сообщение в чат {chat_id} отправлено ЧАСТИЧНО "
+                                 f"({len(result)} из {total} част(ей)).")
+                    if self.telegram:
+                        try:
+                            from tg_bot.utils import NotificationTypes
+                            self.telegram.send_notification(
+                                f"⚠️ Сообщение в чат <code>{chat_id}</code> отправлено <b>частично</b> "
+                                f"({len(result)} из {total} частей). Если это была выдача — проверьте, "
+                                "что покупатель получил всё.",
+                                notification_type=NotificationTypes.other)
+                        except Exception:
+                            logger.debug("TRACEBACK", exc_info=True)
+                    return result
                 return []
         return result
 

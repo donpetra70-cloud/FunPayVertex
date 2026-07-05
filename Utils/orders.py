@@ -70,10 +70,12 @@ def refresh_lot_registry(v: "Vertex") -> int:
 
 def resolve_order_lot(v: "Vertex", description: str) -> dict:
     """
-    Определяет ID лота по описанию заказа через реестр лотов в БД. Два прохода:
-      1) текущие названия АКТИВНЫХ лотов (обычный живой случай — как раньше);
-      2) если не нашли — ВСЁ: неактивные (распроданные) лоты + полная история названий
-         (ловит заказы за оффлайн-окно и заказы под старым названием после переименования).
+    Определяет ID лота по описанию заказа через реестр лотов в БД. ЕДИНЫЙ проход по всем
+    кандидатам (активные + распроданные + история названий): побеждает самое длинное (наиболее
+    конкретное) совпадение, где бы оно ни лежало. Двухпроходная схема «сначала только активные»
+    ошибалась: заказ распроданного «660 uc…» матчился с активным коротким «60 uc…», не дойдя
+    до истории. Активность лота — только тай-брейк при ТОЧНОМ равенстве совпадений (иначе
+    исторические названия давали ложную неоднозначность).
     Возвращает dict от match_lot: lot_id, title, ambiguous, tied_ids.
     """
     empty = {"lot_id": None, "title": None, "ambiguous": False, "tied_ids": []}
@@ -81,9 +83,23 @@ def resolve_order_lot(v: "Vertex", description: str) -> dict:
     if not db:
         return empty
     try:
-        match = match_lot(description, db.get_lot_candidates(active_only=True))
-        if match["lot_id"] is None:
-            match = match_lot(description, db.get_lot_candidates(active_only=False))
+        all_candidates = list(db.get_lot_candidates(active_only=False))
+        match = match_lot(description, all_candidates)
+        if match["lot_id"] is None or not match["ambiguous"]:
+            return match
+        # Ничья между лотами. Тай-брейк 1: ТЕКУЩЕЕ название активного лота бьёт историческое —
+        # иначе старое имя переименованного лота А ложно спорило бы с текущим именем лота Б.
+        active_current = list(db.get_lot_candidates(active_only=True))
+        sub = match_lot(description, active_current)
+        if (sub["lot_id"] is not None and not sub["ambiguous"]
+                and int(sub["lot_id"]) in {int(i) for i in match["tied_ids"]}):
+            return sub
+        # Тай-брейк 2: если ровно один из споривших лотов активен — он и есть ответ.
+        active_ids = {int(i) for i, _ in active_current}
+        tied_active = [i for i in match["tied_ids"] if int(i) in active_ids]
+        if len(tied_active) == 1:
+            return match_lot(description,
+                             [(i, t) for i, t in all_candidates if int(i) == int(tied_active[0])])
         return match
     except Exception:
         logger.debug("TRACEBACK", exc_info=True)
@@ -247,7 +263,9 @@ def sync_pending_orders(v: "Vertex") -> int:
         for row in pending:
             try:
                 vertex_tools.upsert_order_row(spreadsheet, dict(row), worksheet=worksheet, col_ids=col_ids)
-                db.mark_synced(row["order_id"])
+                # Снимок status/lot_id: если заказ изменился, пока шла выгрузка (новый статус или
+                # вылеченный лот), пометка не применится и заказ уйдёт повторно со свежими данными.
+                db.mark_synced(row["order_id"], status=row["status"], lot_id=row["lot_id"])
                 synced += 1
             except Exception as exc:
                 logger.error("Ошибка синхронизации заказа %s в таблицу: %r", row["order_id"], exc)

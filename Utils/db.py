@@ -18,6 +18,7 @@ import configparser
 import logging
 import os
 import sqlite3
+import time
 from datetime import datetime
 from threading import Lock
 from typing import Any, Iterable
@@ -182,12 +183,48 @@ class Database:
                     delivered   INTEGER DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS idx_shop_keys_pending ON shop_keys(lot_id, delivered);
+
+                -- Фаза 3: журнал намерений покупки. Строка пишется ДО POST /purchase: если ответ
+                -- потерялся (сеть), покупка НЕ повторяется — сверка находит её в истории покупок
+                -- магазина и добирает коды (иначе двойное списание или потеря оплаченных ключей).
+                -- status: pending (исход неизвестен) / done / failed (не прошла) /
+                --         orphan (куплено, но коды не добрались до буфера — добрать по purchase_id).
+                CREATE TABLE IF NOT EXISTS shop_purchase_intents (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    lot_id      INTEGER,
+                    position_id INTEGER,
+                    quantity    INTEGER,
+                    status      TEXT DEFAULT 'pending',
+                    purchase_id INTEGER,
+                    created_at  TEXT,
+                    resolved_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_shop_intents_open
+                    ON shop_purchase_intents(status, lot_id);
+
+                -- Межпроцессный замок на FunPay-лот: save_lot постит ВСЕ поля лота, поэтому демпер
+                -- (репрайс) и основной бот (ресток, дозапись secrets) не должны читать-менять-сохранять
+                -- один лот одновременно — иначе один затирает запись другого (потеря купленных ключей).
+                -- Хранится expires_ts ДЕРЖАТЕЛЯ: протухание судит его собственный ttl, а не ttl
+                -- захватчика (иначе короткий ttl демпера крал бы живой длинный замок рестока).
+                CREATE TABLE IF NOT EXISTS lot_locks (
+                    lot_id      INTEGER PRIMARY KEY,
+                    owner       TEXT,
+                    expires_ts  INTEGER
+                );
                 """
             )
             # Мягкая миграция существующих БД: колонка lots.active появилась позже.
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(lots);")}
             if "active" not in cols:
                 conn.execute("ALTER TABLE lots ADD COLUMN active INTEGER DEFAULT 1;")
+            # lot_locks: ранняя версия хранила acquired_ts (протухание судил захватчик — короткий
+            # ttl крал живой длинный замок). Замки эфемерны — таблицу безопасно пересоздать.
+            lcols = {r["name"] for r in conn.execute("PRAGMA table_info(lot_locks);")}
+            if lcols and "expires_ts" not in lcols:
+                conn.execute("DROP TABLE lot_locks;")
+                conn.execute("CREATE TABLE lot_locks (lot_id INTEGER PRIMARY KEY, owner TEXT, "
+                             "expires_ts INTEGER);")
             # Засеваем историю названий текущим реестром (разово безвредно: INSERT OR IGNORE).
             conn.execute("INSERT OR IGNORE INTO lot_titles(lot_id, title, last_seen) "
                          "SELECT lot_id, title, updated_at FROM lots WHERE title IS NOT NULL;")
@@ -313,13 +350,23 @@ class Database:
                 (limit,),
             ).fetchall()
 
-    def mark_synced(self, order_id: str) -> None:
+    def mark_synced(self, order_id: str, status: str | None = None, lot_id=_UNSET) -> None:
+        """Помечает заказ выгруженным в таблицу. status/lot_id — снимок строки, которая РЕАЛЬНО
+        ушла в таблицу: если за время выгрузки (секунды сетевого I/O Google Sheets) заказ успел
+        измениться (новый статус или вылеченный лот поставили synced=0), пометка НЕ применяется —
+        заказ уйдёт в таблицу повторно со свежими данными. Без снимка безусловный UPDATE затирал
+        параллельное изменение, и оно застревало несинхронизированным."""
         now = datetime.now().isoformat(timespec="seconds")
+        sql = "UPDATE orders SET synced = 1, sheet_synced_at = ? WHERE order_id = ?"
+        params: list = [now, str(order_id)]
+        if status is not None:
+            sql += " AND status = ?"
+            params.append(status)
+        if lot_id is not _UNSET:
+            sql += " AND lot_id IS ?"
+            params.append(lot_id)
         with self._write_lock, self._connect() as conn:
-            conn.execute(
-                "UPDATE orders SET synced = 1, sheet_synced_at = ? WHERE order_id = ?;",
-                (now, str(order_id)),
-            )
+            conn.execute(sql + ";", params)
 
     def get_order(self, order_id: str) -> sqlite3.Row | None:
         with self._connect() as conn:
@@ -521,6 +568,96 @@ class Database:
             return
         with self._write_lock, self._connect() as conn:
             conn.executemany("UPDATE shop_keys SET delivered = 1 WHERE id = ?;", ids)
+
+    def count_purchase_keys(self, purchase_id) -> int:
+        """Сколько кодов этой покупки уже в буфере — защита сверки от повторного добора."""
+        with self._connect() as conn:
+            return conn.execute("SELECT COUNT(*) FROM shop_keys WHERE purchase_id = ?;",
+                                (int(purchase_id),)).fetchone()[0]
+
+    def count_keys_since(self, lot_id, position_id, created_at: str) -> int:
+        """Коды этого лота/позиции, буферизованные НЕ РАНЬШЕ created_at. Сверка так распознаёт
+        интент, чья покупка уже доехала до буфера (краш между add_shop_keys и закрытием интента):
+        одновременно открыт максимум один интент на лот, значит такие коды — его."""
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT COUNT(*) FROM shop_keys WHERE lot_id = ? AND position_id = ? "
+                "AND created_at >= ?;",
+                (int(lot_id), int(position_id), str(created_at))).fetchone()[0]
+
+    # ------------------------------- Фаза 3: журнал намерений покупки (интенты)
+    def add_purchase_intent(self, lot_id, position_id, quantity) -> int:
+        """Фиксирует намерение купить ДО POST /purchase. Возвращает id интента."""
+        with self._write_lock, self._connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO shop_purchase_intents(lot_id, position_id, quantity, status, created_at) "
+                "VALUES (?, ?, ?, 'pending', ?);",
+                (int(lot_id), int(position_id), int(quantity), _now()))
+            return int(cur.lastrowid)
+
+    def set_purchase_intent(self, intent_id, status: str, purchase_id=None) -> None:
+        """Обновляет исход интента (done/failed/orphan) и, если известен, ID покупки магазина."""
+        with self._write_lock, self._connect() as conn:
+            if purchase_id is None:
+                conn.execute(
+                    "UPDATE shop_purchase_intents SET status = ?, resolved_at = ? WHERE id = ?;",
+                    (status, _now(), int(intent_id)))
+            else:
+                conn.execute(
+                    "UPDATE shop_purchase_intents SET status = ?, purchase_id = ?, resolved_at = ? "
+                    "WHERE id = ?;",
+                    (status, int(purchase_id), _now(), int(intent_id)))
+
+    def get_open_purchase_intents(self, lot_id=None) -> list[sqlite3.Row]:
+        """Незавершённые интенты (pending — исход неизвестен; orphan — куплено, коды не добраны)."""
+        with self._connect() as conn:
+            if lot_id is None:
+                return conn.execute(
+                    "SELECT * FROM shop_purchase_intents WHERE status IN ('pending','orphan') "
+                    "ORDER BY id;").fetchall()
+            return conn.execute(
+                "SELECT * FROM shop_purchase_intents WHERE status IN ('pending','orphan') "
+                "AND lot_id = ? ORDER BY id;", (int(lot_id),)).fetchall()
+
+    def count_open_purchase_intents(self, lot_id) -> int:
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT COUNT(*) FROM shop_purchase_intents WHERE status IN ('pending','orphan') "
+                "AND lot_id = ?;", (int(lot_id),)).fetchone()[0]
+
+    def known_purchase_ids(self) -> set[int]:
+        """ID покупок магазина, которые нам уже известны (буфер + интенты) — сверка ищет
+        потерянную покупку среди НЕИЗВЕСТНЫХ, чтобы не присвоить чужую/старую."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT purchase_id FROM shop_keys WHERE purchase_id IS NOT NULL "
+                "UNION SELECT purchase_id FROM shop_purchase_intents WHERE purchase_id IS NOT NULL;"
+            ).fetchall()
+            return {int(r[0]) for r in rows}
+
+    # --------------------------------------- Фаза 3: межпроцессный замок лота
+    def acquire_lot_lock(self, lot_id, owner: str, ttl: int = 300) -> bool:
+        """Пытается взять замок на лот (демпер vs ресток vs авто-восстановление). True — замок наш.
+        ttl — на сколько секунд НАШ замок останется валиден (пишется как expires_ts): протухание
+        судит ttl ДЕРЖАТЕЛЯ, чужой ttl роли не играет. Свой же (после падения без release) замок
+        перехватывается — каждый owner-строка должна работать в ОДНОМ потоке (для многопоточных
+        вызовов owner делают уникальным на поток, см. handlers.update_lot_state)."""
+        now = int(time.time())
+        with self._write_lock, self._connect() as conn:
+            conn.execute(
+                "DELETE FROM lot_locks WHERE lot_id = ? AND (expires_ts < ? OR owner = ?);",
+                (int(lot_id), now, owner))
+            try:
+                conn.execute("INSERT INTO lot_locks(lot_id, owner, expires_ts) VALUES (?, ?, ?);",
+                             (int(lot_id), owner, now + max(1, int(ttl))))
+                return True
+            except sqlite3.IntegrityError:
+                return False
+
+    def release_lot_lock(self, lot_id, owner: str) -> None:
+        with self._write_lock, self._connect() as conn:
+            conn.execute("DELETE FROM lot_locks WHERE lot_id = ? AND owner = ?;",
+                         (int(lot_id), owner))
 
 
 class _DumpingSection:

@@ -8,6 +8,7 @@
 import os
 import sys
 import tempfile
+from datetime import datetime
 
 import requests
 
@@ -120,6 +121,37 @@ def test_client():
         check("сетевая ошибка -> ShopAPIError", True)
         check("сетевая ошибка -> code network_error", e.code == "network_error")
 
+    # MONEY-SAFETY: POST /purchase при сетевом сбое НЕ ретраится (иначе двойное списание,
+    # если сервер уже провёл покупку, а ответ потерялся)
+    psess = FakeSession(net_handler)
+    pc = ShopClient("https://x", "T", session=psess, attempts=3)
+    try:
+        pc.purchase(1, 5)
+        check("purchase net-fail -> ShopAPIError", False)
+    except ShopAPIError as e:
+        check("purchase net-fail -> ShopAPIError network_error", e.code == "network_error")
+    check("purchase: ровно ОДНА попытка (без ретраев)", len(psess.calls) == 1)
+
+    # GET-ретраи при этом сохранились
+    gsess = FakeSession(net_handler)
+    gc2 = ShopClient("https://x", "T", session=gsess, attempts=2)
+    try:
+        gc2.get_me()
+    except ShopAPIError:
+        pass
+    check("GET: сетевые ретраи работают (2 попытки)", len(gsess.calls) == 2)
+
+    # list_purchases (история покупок — для сверки потерянных ответов)
+    def hist_handler(method, url, params, json):
+        if url.endswith("/api/store/purchases"):
+            return FakeResp(200, {"success": True, "total": 1, "purchases": [
+                {"id": 7, "position": {"id": 42}, "quantity": 2, "total_price": 1.0,
+                 "created_at": "2026-07-05T10:00:00Z"}]})
+        return FakeResp(404, {"success": False, "code": "not_found", "detail": "no"})
+    hc = ShopClient("https://x", "T", session=FakeSession(hist_handler))
+    hist = hc.list_purchases()
+    check("list_purchases -> история", len(hist) == 1 and hist[0]["id"] == 7)
+
 
 def test_db():
     print("\n=== БД: shop_restock / shop_keys ===")
@@ -172,14 +204,58 @@ def test_db():
     check("буфер по лотам изолирован", db.count_undelivered_keys(111) == 1 and db.count_undelivered_keys(999) == 1)
     check("get_undelivered без лота -> все", len(db.get_undelivered_keys()) == 2)
 
+    # --- интенты покупок (журнал «деньги в полёте») ---
+    check("count_purchase_keys по покупке", db.count_purchase_keys(7) == 3)
+    iid = db.add_purchase_intent(111, 42, 5)
+    check("интент открыт", db.count_open_purchase_intents(111) == 1)
+    check("get_open: интент виден", len(db.get_open_purchase_intents()) == 1)
+    db.set_purchase_intent(iid, "done", purchase_id=777)
+    check("интент done -> закрыт", db.count_open_purchase_intents(111) == 0)
+    check("known_purchase_ids: буфер + интенты", {7, 8, 777} <= db.known_purchase_ids())
+    iid2 = db.add_purchase_intent(111, 42, 5)
+    db.set_purchase_intent(iid2, "failed")
+    check("интент failed -> закрыт", db.count_open_purchase_intents(111) == 0)
+    iid3 = db.add_purchase_intent(111, 42, 5)
+    db.set_purchase_intent(iid3, "orphan", purchase_id=888)
+    check("интент orphan -> считается открытым", db.count_open_purchase_intents(111) == 1)
+    db.set_purchase_intent(iid3, "done")
+    check("orphan закрыт, purchase_id сохранён",
+          db.count_open_purchase_intents(111) == 0 and 888 in db.known_purchase_ids())
+
+    # --- межпроцессный замок лота (демпер vs ресток) ---
+    check("замок взят", db.acquire_lot_lock(111, "dumper") is True)
+    check("чужой замок не взять", db.acquire_lot_lock(111, "restock") is False)
+    check("свой замок перехватывается (после падения без release)",
+          db.acquire_lot_lock(111, "dumper") is True)
+    db.release_lot_lock(111, "dumper")
+    check("после release берётся другим владельцем", db.acquire_lot_lock(111, "restock") is True)
+    # Протухание судит ttl ДЕРЖАТЕЛЯ: короткий ttl захватчика НЕ крадёт живой чужой замок
+    check("живой чужой замок не крадётся коротким ttl захватчика",
+          db.acquire_lot_lock(111, "dumper", ttl=-999) is False)
+    # ...а замок, истёкший по СОБСТВЕННОМУ ttl, перехватывается
+    import sqlite3 as _sq
+    _c = _sq.connect(db.path)
+    _c.execute("UPDATE lot_locks SET expires_ts = 1 WHERE lot_id = 111;")
+    _c.commit(); _c.close()
+    check("истёкший по своему ttl замок перехватывается", db.acquire_lot_lock(111, "dumper") is True)
+    db.release_lot_lock(111, "dumper")
+
 
 class _FakeShop:
-    """Мок магазина для sync_prices: position_id -> price; errors -> позиции, которые бросают ShopAPIError."""
-    def __init__(self, prices, errors=(), balance="100", purchase_error=None):
+    """Мок магазина: position_id -> price; errors -> позиции с ShopAPIError; charges — сколько раз
+    РЕАЛЬНО списаны деньги; history — история покупок (для list_purchases/get_purchase — сверка).
+    purchase_network_fail: 'lost' — сеть упала ДО покупки (денег нет), 'committed' — сервер провёл
+    покупку, но ответ потерялся (классика двойного списания), 'http5xx' — бэкенд провёл покупку,
+    а шлюз вернул 504 (тот же риск, но ошибка приходит как HTTP-ответ, а не как сетевая)."""
+    def __init__(self, prices, errors=(), balance="100", purchase_error=None,
+                 purchase_network_fail=None):
         self.prices = dict(prices)
         self.errors = set(errors)
         self.balance = balance
         self.purchase_error = purchase_error   # код ShopAPIError на purchase, или None
+        self.purchase_network_fail = purchase_network_fail
+        self.history = []
+        self.charges = 0
         self._pid = 1000
 
     def get_position(self, position_id):
@@ -198,9 +274,30 @@ class _FakeShop:
     def purchase(self, position_id, quantity=1):
         if self.purchase_error:
             raise ShopAPIError(400, self.purchase_error, "err")
+        if self.purchase_network_fail == "lost":
+            raise ShopAPIError(None, "network_error", "timeout before commit")
         self._pid += 1
-        return {"id": self._pid, "quantity": quantity,
-                "products": [f"K{position_id}-{i}" for i in range(quantity)]}
+        self.charges += 1
+        rec = {"id": self._pid, "position": {"id": position_id}, "quantity": quantity,
+               "total_price": (self.prices.get(position_id) or 0) * quantity,
+               "created_at": datetime.now().isoformat(),
+               "products": [f"K{position_id}-{self._pid}-{i}" for i in range(quantity)]}
+        self.history.append(rec)
+        if self.purchase_network_fail == "committed":
+            raise ShopAPIError(None, "network_error", "timeout after commit")
+        if self.purchase_network_fail == "http5xx":
+            raise ShopAPIError(504, None, "gateway timeout after commit")
+        return dict(rec)
+
+    def list_purchases(self, limit=50, offset=0):
+        out = [{k: v for k, v in p.items() if k != "products"} for p in reversed(self.history)]
+        return out[offset:offset + limit]
+
+    def get_purchase(self, purchase_id):
+        for p in self.history:
+            if p["id"] == purchase_id:
+                return dict(p)
+        raise ShopAPIError(404, "not_found", "no")
 
 
 class _FakeLot:
@@ -326,8 +423,19 @@ def test_panel():
     # set_restock_int
     check("set min_stock", shop_cp.set_restock_int(v, 500, "min_stock", "5")[0] and db.get_shop_restock(500)["min_stock"] == 5)
     check("set buy_restock", shop_cp.set_restock_int(v, 500, "buy_restock", "100")[0] and db.get_shop_restock(500)["buy_restock"] == 100)
-    check("set units_per_sale 0 -> отказ (minv=1)", shop_cp.set_restock_int(v, 500, "units_per_sale", "0")[0] is False)
-    check("set units_per_sale 2", shop_cp.set_restock_int(v, 500, "units_per_sale", "2")[0] and db.get_shop_restock(500)["units_per_sale"] == 2)
+    check("set: мусор -> отказ", shop_cp.set_restock_int(v, 500, "min_stock", "-1")[0] is False)
+
+    # can_enable_restock: тумблер включается только у настроенного лота (порог 0 = молчаливое
+    # «никогда не покупает» — теперь панель такое не даёт включить)
+    check("enable: без строки -> отказ", shop_cp.can_enable_restock(None)[0] is False)
+    db.set_shop_restock(600, position_id=67)
+    check("enable: без порога -> отказ", shop_cp.can_enable_restock(db.get_shop_restock(600))[0] is False)
+    db.set_shop_restock(600, min_stock=3)
+    check("enable: без докупки -> отказ", shop_cp.can_enable_restock(db.get_shop_restock(600))[0] is False)
+    db.set_shop_restock(600, buy_restock=10)
+    check("enable: настроенный лот -> ок", shop_cp.can_enable_restock(db.get_shop_restock(600))[0] is True)
+    check("panel text: поле units_per_sale убрано",
+          "за 1 продажу" not in shop_cp.format_shop_panel_text(v, 500))
 
     # текст панели
     txt = shop_cp.format_shop_panel_text(v, 500)
@@ -423,6 +531,156 @@ def test_restock():
     shop_sync.restock_lots(v)
     check("restock дедуп: не задвоил (в secrets по-прежнему 2)", len(_lines(acc.secrets[L])) == 2)
     check("restock дедуп: буфер помечен выданным", db.count_undelivered_keys(L) == 0)
+
+    # 7) MONEY-SAFETY: ответ на покупку ПОТЕРЯЛСЯ, но сервер покупку провёл -> повтора нет,
+    #    сверка находит её в истории и добирает коды (двойного списания нет)
+    db = fresh_db("vtx_test_restock7.db")
+    L = 706
+    db.set_shop_restock(L, position_id=67, restock_enabled=1, min_stock=3, buy_restock=5)
+    acc = _FakeAccount({L: ""})
+    shop = _FakeShop({67: 0.001}, purchase_network_fail="committed")
+    tg = TG()
+    v = _FakeV(db, shop, account=acc, telegram=tg)
+    shop_sync.restock_lots(v)
+    check("net-fail: списание ровно одно", shop.charges == 1)
+    check("net-fail: интент открыт (pending)", db.count_open_purchase_intents(L) == 1)
+    check("net-fail: алерт «результат неизвестен»", any("неизвестен" in t.lower() for _, t in tg.sent))
+    check("net-fail: secrets не тронут в сбойном проходе", _lines(acc.secrets[L]) == [])
+    shop.purchase_network_fail = None
+    shop_sync.restock_lots(v)   # сверка: нашла покупку в истории -> добрала коды -> дописала
+    check("сверка: интент закрыт", db.count_open_purchase_intents(L) == 0)
+    check("сверка: ключи доехали в FunPay (5)", len(_lines(acc.secrets[L])) == 5)
+    check("сверка: ПОВТОРНОЙ покупки не было", shop.charges == 1)
+
+    # 8) сеть упала ДО покупки (денег нет): после grace интент failed, ресток разблокируется
+    db = fresh_db("vtx_test_restock8.db")
+    L = 707
+    db.set_shop_restock(L, position_id=67, restock_enabled=1, min_stock=3, buy_restock=5)
+    acc = _FakeAccount({L: ""})
+    shop = _FakeShop({67: 0.001}, purchase_network_fail="lost")
+    v = _FakeV(db, shop, account=acc, telegram=TG())
+    shop_sync.restock_lots(v)
+    check("lost: денег не списано", shop.charges == 0)
+    check("lost: интент pending (лот заблокирован)", db.count_open_purchase_intents(L) == 1)
+    shop.purchase_network_fail = None
+    shop_sync.restock_lots(v)   # grace ещё не вышел -> интент висит, покупки нет
+    check("lost: до grace покупки нет", shop.charges == 0 and db.count_open_purchase_intents(L) == 1)
+    old_grace = shop_sync.INTENT_FAIL_GRACE
+    shop_sync.INTENT_FAIL_GRACE = -1
+    try:
+        shop_sync.restock_lots(v)
+    finally:
+        shop_sync.INTENT_FAIL_GRACE = old_grace
+    check("lost: после grace интент failed и куплено заново",
+          db.count_open_purchase_intents(L) == 0 and shop.charges == 1)
+    check("lost: ключи дописаны", len(_lines(acc.secrets[L])) == 5)
+
+    # 9) БД упала на буфере ПОСЛЕ покупки -> orphan + громкий алерт; сверка добирает через get_purchase
+    db = fresh_db("vtx_test_restock9.db")
+    L = 708
+    db.set_shop_restock(L, position_id=67, restock_enabled=1, min_stock=3, buy_restock=5)
+    acc = _FakeAccount({L: ""})
+    shop = _FakeShop({67: 0.001})
+    tg = TG()
+    v = _FakeV(db, shop, account=acc, telegram=tg)
+    orig_add = db.add_shop_keys
+    def _boom(*a, **k):
+        raise RuntimeError("db fail")
+    db.add_shop_keys = _boom
+    try:
+        shop_sync.restock_lots(v)
+    finally:
+        db.add_shop_keys = orig_add
+    check("db-fail: списание одно", shop.charges == 1)
+    check("db-fail: интент orphan открыт", db.count_open_purchase_intents(L) == 1)
+    check("db-fail: громкий алерт про буфер", any("буфер" in t.lower() for _, t in tg.sent))
+    shop_sync.restock_lots(v)   # сверка добирает по purchase_id
+    check("db-fail: сверка закрыла интент", db.count_open_purchase_intents(L) == 0)
+    check("db-fail: ключи в FunPay, повтора покупки нет",
+          len(_lines(acc.secrets[L])) == 5 and shop.charges == 1)
+
+    # 10) легаси-строка: ресток включён, но порог 0 -> алерт вместо молчания, покупки нет
+    db = fresh_db("vtx_test_restock10.db")
+    L = 709
+    db.set_shop_restock(L, position_id=67, restock_enabled=1, min_stock=0, buy_restock=5)
+    shop = _FakeShop({67: 0.001})
+    tg = TG()
+    v = _FakeV(db, shop, account=_FakeAccount({L: ""}), telegram=tg)
+    shop_sync.restock_lots(v)
+    check("порог 0: покупки нет", shop.charges == 0)
+    check("порог 0: алерт о ненастроенном рестоке", any("порог" in t.lower() for _, t in tg.sent))
+
+    # 11) замок лота: демпер держит лот -> ресток пропускает; после release — покупает
+    db = fresh_db("vtx_test_restock11.db")
+    L = 710
+    db.set_shop_restock(L, position_id=67, restock_enabled=1, min_stock=3, buy_restock=5)
+    shop = _FakeShop({67: 0.001})
+    acc = _FakeAccount({L: ""})
+    v = _FakeV(db, shop, account=acc, telegram=TG())
+    db.acquire_lot_lock(L, "dumper")
+    shop_sync.restock_lots(v)
+    check("замок: лот занят демпером -> покупки нет", shop.charges == 0 and acc.save_calls == 0)
+    db.release_lot_lock(L, "dumper")
+    shop_sync.restock_lots(v)
+    check("замок: после освобождения купил и дописал",
+          shop.charges == 1 and len(_lines(acc.secrets[L])) == 5)
+    check("замок: ресток отпустил замок за собой", db.acquire_lot_lock(L, "dumper") is True)
+    db.release_lot_lock(L, "dumper")
+
+    # 12) ГОНКА С ПРОДАЖЕЙ: пока шла покупка, Авто-выдача продала ключ -> свежий слепок перед
+    #     save_lot НЕ воскрешает проданный ключ (раньше старый слепок вернул бы его в продажу)
+    class _RaceAccount(_FakeAccount):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.reads = 0
+        def get_lot_fields(self, lot_id):
+            self.reads += 1
+            if self.reads == 2:   # свежее чтение ПОСЛЕ покупки: OLD-1 уже продан покупателем
+                cur = _lines(self.secrets.get(int(lot_id), ""))
+                self.secrets[int(lot_id)] = "\n".join(cur[1:])
+            return super().get_lot_fields(lot_id)
+    db = fresh_db("vtx_test_restock12.db")
+    L = 711
+    db.set_shop_restock(L, position_id=67, restock_enabled=1, min_stock=3, buy_restock=2)
+    acc = _RaceAccount({L: "OLD-1\nOLD-2"})
+    v = _FakeV(db, _FakeShop({67: 0.001}), account=acc, telegram=TG())
+    shop_sync.restock_lots(v)
+    final = _lines(acc.secrets[L])
+    check("гонка: проданный ключ НЕ воскрешён", "OLD-1" not in final)
+    check("гонка: остаток на месте + 2 новых (итого 3)",
+          final and final[0] == "OLD-2" and len(final) == 3)
+
+    # 13) шлюз вернул 5xx ПОСЛЕ того, как бэкенд провёл покупку: НЕ считаем «точно не прошла» —
+    #     интент остаётся открыт, сверка добирает без повторного списания
+    db = fresh_db("vtx_test_restock13.db")
+    L = 713
+    db.set_shop_restock(L, position_id=67, restock_enabled=1, min_stock=3, buy_restock=5)
+    acc = _FakeAccount({L: ""})
+    shop = _FakeShop({67: 0.001}, purchase_network_fail="http5xx")
+    v = _FakeV(db, shop, account=acc, telegram=TG())
+    shop_sync.restock_lots(v)
+    check("5xx: списание одно", shop.charges == 1)
+    check("5xx: интент открыт (НЕ failed)", db.count_open_purchase_intents(L) == 1)
+    shop.purchase_network_fail = None
+    shop_sync.restock_lots(v)
+    check("5xx: сверка добрала коды без повторной покупки",
+          shop.charges == 1 and len(_lines(acc.secrets[L])) == 5)
+    check("5xx: интент закрыт", db.count_open_purchase_intents(L) == 0)
+
+    # 14) краш между буфером и закрытием интента: сверка видит доехавшие ключи этого интента ->
+    #     закрывает его как done (а не ложное «покупка не прошла») и досылает без покупки
+    db = fresh_db("vtx_test_restock14.db")
+    L = 714
+    db.set_shop_restock(L, position_id=67, restock_enabled=1, min_stock=2, buy_restock=2)
+    db.add_purchase_intent(L, 67, 2)                 # интент остался pending (краш до закрытия)
+    db.add_shop_keys(L, 67, 4242, ["CR-1", "CR-2"])  # но покупка уже доехала до буфера
+    acc = _FakeAccount({L: ""})
+    shop = _FakeShop({67: 0.001})
+    v = _FakeV(db, shop, account=acc, telegram=TG())
+    shop_sync.restock_lots(v)
+    check("crash-recovery: интент закрыт по ключам в буфере", db.count_open_purchase_intents(L) == 0)
+    check("crash-recovery: ключи дописаны, повторной покупки нет",
+          len(_lines(acc.secrets[L])) == 2 and shop.charges == 0)
 
 
 if __name__ == "__main__":

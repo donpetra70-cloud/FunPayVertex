@@ -689,7 +689,8 @@ def upsert_order_row(spreadsheet: Spreadsheet, row: dict, worksheet: Worksheet =
     """
     Идемпотентно записывает заказ в таблицу:
     - если строки с таким ID заказа нет — добавляет новую (с ID лота и цветом по статусу);
-    - если строка есть — обновляет статус и цвет (не трогая остальные ячейки).
+    - если строка есть — обновляет статус и цвет, а при известном lot_id также «Товар»/«ID Лота»
+      (самолечение реестра дозаполняет лот у старых заказов — иначе он не доезжал до таблицы).
 
     worksheet/col_ids можно передать заранее (при пакетной синхронизации), чтобы не читать
     лист и колонку A на КАЖДЫЙ заказ — иначе быстро упираемся в квоту Google Sheets.
@@ -723,7 +724,14 @@ def upsert_order_row(spreadsheet: Spreadsheet, row: dict, worksheet: Worksheet =
         col_ids.append(order_id_str)  # держим локальный список актуальным для след. заказов пакета
         _color_row_by_status(worksheet, spreadsheet, len(col_ids), row.get("status"))
     else:
-        worksheet.update_cell(row_index, 6, row.get("status") or "")
+        # Статус + (при известном лоте) «Товар»/«ID Лота» одним batch-вызовом — бережём квоту Sheets.
+        updates = []
+        if row.get("lot_id") is not None:
+            updates.append({"range": f"B{row_index}:C{row_index}",
+                            "values": [[row.get("lot_title") or row.get("description") or "",
+                                        row.get("lot_id")]]})
+        updates.append({"range": f"F{row_index}", "values": [[row.get("status") or ""]]})
+        worksheet.batch_update(updates)
         _color_row_by_status(worksheet, spreadsheet, row_index, row.get("status"))
 
 

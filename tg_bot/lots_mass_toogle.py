@@ -232,52 +232,75 @@ def init(vertex: Vertex, *args):
                 .add(B(_("gl_back"), None, GROUPS_LIST_CBT + f":{offset}"))
         )
     
+    def _toggle_lot(lot_id, active: bool) -> None:
+        """Включает/выключает один лот ПОД межпроцессным замком: save_lot постит ВСЕ поля лота,
+        без замка масс-тумблер мог сохранить старый слепок поверх записи демпера (цена) или
+        рестока (свежекупленные ключи в secrets)."""
+        import threading
+        import time as _time
+        db = getattr(vertex, "db", None)
+        owner = f"masstoggle-{threading.get_ident()}"
+        locked = False
+        if db:
+            for _ in range(3):
+                locked = db.acquire_lot_lock(lot_id, owner, ttl=60)
+                if locked:
+                    break
+                _time.sleep(2)
+            if not locked:
+                logger.warning("Лот %s занят (демпер/ресток) — пропущен в масс-тумблере", lot_id)
+                return
+        try:
+            lot_fields = vertex.account.get_lot_fields(lot_id)
+            if lot_fields and lot_fields.active is not active:
+                lot_fields.active = active
+                vertex.account.save_lot(lot_fields)
+                logger.info("Лот %s был %s", lot_id, "включен" if active else "отключен")
+        finally:
+            if locked:
+                try:
+                    db.release_lot_lock(lot_id, owner)
+                except Exception:
+                    logger.debug("TRACEBACK:", exc_info=True)
+
     def enable_lots(call: CallbackQuery):
         assert call.data
         index = int(call.data.split(":")[1])
-        
+
         group_name = LotsGroupsData.groups_list()[index]
         lot_ids = LotsGroupsData.groups[group_name]
-        
+
         bot.answer_callback_query(call.id, text="⏳ Включение лотов...")
-        
+
         for lot_id in lot_ids:
             try:
-                lot_fields = vertex.account.get_lot_fields(lot_id)
-                if lot_fields and lot_fields.active is False:
-                    lot_fields.active = True
-                    vertex.account.save_lot(lot_fields)
-                    logger.info("Лот %s был включен", lot_id)
+                _toggle_lot(lot_id, True)
             except Exception as exc:
                 logger.error("Ошибка при включении лота %s: %s", lot_id, exc)
                 logger.debug("TRACEBACK:", exc_info=True)
-        
+
         bot.send_message(
             chat_id=call.message.chat.id,
             text=f"✅ Все лоты в группе <b>{group_name}</b> были включены.",
         )
-    
-    
+
+
     def disable_lots(call: CallbackQuery):
         assert call.data
         index = int(call.data.split(":")[1])
-        
+
         group_name = LotsGroupsData.groups_list()[index]
         lot_ids = LotsGroupsData.groups[group_name]
-        
+
         bot.answer_callback_query(call.id, text="⏳ Отключение лотов...")
-        
+
         for lot_id in lot_ids:
             try:
-                lot_fields = vertex.account.get_lot_fields(lot_id)
-                if lot_fields and lot_fields.active is True:
-                    lot_fields.active = False
-                    vertex.account.save_lot(lot_fields)
-                    logger.info("Лот %s был отключен", lot_id)
+                _toggle_lot(lot_id, False)
             except Exception as exc:
                 logger.error("Ошибка при отключении лота %s: %s", lot_id, exc)
                 logger.debug("TRACEBACK:", exc_info=True)
-        
+
         bot.send_message(
             chat_id=call.message.chat.id,
             text=f"✅ Все лоты в группе <b>{group_name}</b> были отключены.",

@@ -1,7 +1,9 @@
 """
 Панель «Магазин / Ресток» лота (Фаза 3). Плагин ПУ: привязка FunPay-лота к позиции магазина
-(shop_restock.position_id) + настройки авто-рестока (MIN_STOCK / BUY_RESTOCK / units_per_sale) +
-тумблер авто-рестока. Открывается из панели демпера (кнопка «🛒 Магазин / Ресток»).
+(shop_restock.position_id) + настройки авто-рестока (MIN_STOCK / BUY_RESTOCK) + тумблер
+авто-рестока. Открывается из панели демпера (кнопка «🛒 Магазин / Ресток»).
+1 продажа FunPay = 1 строка secrets = 1 ключ (решение пользователя); поле units_per_sale
+убрано из панели как неиспользуемое (колонка в БД осталась инертной).
 
 Часть B (синк цены) использует привязку сразу. Часть A (авто-докупка) — следующий инкремент.
 Здесь НЕТ покупок и записи в FunPay: только чтение позиции (get_position) для проверки/показа и
@@ -31,7 +33,6 @@ _UNBIND = "shop.unbind"
 _TOGGLE = "shop.toggle"
 _EMIN = "shop.emin"
 _EBUY = "shop.ebuy"
-_EUNITS = "shop.eunits"
 
 
 # =============================== чистая логика ===============================
@@ -65,13 +66,24 @@ def bind_position(v, lot_id, position_id_raw) -> tuple[bool, str]:
 
 
 def set_restock_int(v, lot_id, field, raw) -> tuple[bool, str]:
-    """Устанавливает целочисленное поле рестока. field: min_stock / buy_restock / units_per_sale."""
-    minv = 1 if field == "units_per_sale" else 0
-    n = parse_int(raw, minv=minv)
+    """Устанавливает целочисленное поле рестока. field: min_stock / buy_restock."""
+    n = parse_int(raw, minv=0)
     if n is None:
-        return False, f"❌ Нужно целое число ≥ {minv}."
+        return False, "❌ Нужно целое число ≥ 0."
     v.db.set_shop_restock(lot_id, **{field: n})
     return True, "✅ Сохранено."
+
+
+def can_enable_restock(row) -> tuple[bool, str]:
+    """Проверка перед включением рестока: с порогом 0 цикл молча никогда не покупает
+    (len(секретов) >= 0 всегда истинно), поэтому включаем только настроенный лот."""
+    if not row or row["position_id"] is None:
+        return False, "Сначала привяжите позицию магазина."
+    if (row["min_stock"] or 0) < 1:
+        return False, "Задайте «Порог остатка» ≥ 1 — с порогом 0 ресток никогда не сработает."
+    if (row["buy_restock"] or 0) < 1:
+        return False, "Задайте «Докупать за раз» ≥ 1 — иначе нечего покупать."
+    return True, ""
 
 
 def format_shop_panel_text(v, lot_id) -> str:
@@ -80,7 +92,6 @@ def format_shop_panel_text(v, lot_id) -> str:
     restock_on = bool(row and row["restock_enabled"])
     min_stock = (row["min_stock"] if row else 0) or 0
     buy = (row["buy_restock"] if row else 0) or 0
-    units = (row["units_per_sale"] if row else 1) or 1
 
     lines = [f"🛒 <b>Магазин / Ресток — лот <code>{lot_id}</code></b>", ""]
     if pid is None:
@@ -100,12 +111,11 @@ def format_shop_panel_text(v, lot_id) -> str:
         f"Авто-ресток: <b>{'✅ вкл' if restock_on else '❌ выкл'}</b>",
         f"Докупать, когда на FunPay меньше: <b>{min_stock}</b>",
         f"Докупать за раз: <b>{buy}</b>",
-        f"Штук магазина за 1 продажу: <b>{units}</b>",
     ]
     if getattr(v, "shop", None) is None:
         lines += ["", "⚠️ Магазин выключен ([Shop].enabled=0) — синк цены и ресток не работают."]
-    elif restock_on and buy < 1:
-        lines += ["", "⚠️ Ресток включён, но «докупать за раз» = 0 — ничего не купится."]
+    elif restock_on and (min_stock < 1 or buy < 1):
+        lines += ["", "⚠️ Ресток включён, но порог/докупка не заданы (≥ 1) — ничего не купится."]
     return "\n".join(lines)
 
 
@@ -120,7 +130,6 @@ def shop_panel_kb(v, lot_id) -> K:
         kb.add(B(f"♻️ Авто-ресток: {'✅ вкл' if restock_on else '❌ выкл'}", callback_data=f"{_TOGGLE}:{lot_id}"))
         kb.row(B("✏️ Порог остатка", callback_data=f"{_EMIN}:{lot_id}"),
                B("✏️ Докупать", callback_data=f"{_EBUY}:{lot_id}"))
-        kb.add(B("✏️ Штук за продажу", callback_data=f"{_EUNITS}:{lot_id}"))
         kb.add(B("🗑 Отвязать", callback_data=f"{_UNBIND}:{lot_id}"))
     kb.add(B("◀️ К лоту", callback_data=f"{CBT.EDIT_ADUMP_LOT}:{lot_id}"))
     return kb
@@ -151,7 +160,13 @@ def init_shop_cp(vtx: "Vertex", *args):
     def toggle(c: CallbackQuery):
         lot_id = c.data.split(":")[1]
         row = vtx.db.get_shop_restock(lot_id)
-        vtx.db.set_shop_restock(lot_id, restock_enabled=0 if (row and row["restock_enabled"]) else 1)
+        if row and row["restock_enabled"]:
+            vtx.db.set_shop_restock(lot_id, restock_enabled=0)
+        else:
+            ok, why = can_enable_restock(row)
+            if not ok:
+                return bot.answer_callback_query(c.id, f"❌ {why}", show_alert=True)
+            vtx.db.set_shop_restock(lot_id, restock_enabled=1)
         _render(c.message.chat.id, c.message.id, lot_id)
         bot.answer_callback_query(c.id)
 
@@ -225,8 +240,6 @@ def init_shop_cp(vtx: "Vertex", *args):
     def emin_input(m): _edit_int_input(m, "min_stock")
     def ebuy_start(c): _edit_int_start(c, _EBUY, "✏️ Сколько штук докупать за раз:")
     def ebuy_input(m): _edit_int_input(m, "buy_restock")
-    def eunits_start(c): _edit_int_start(c, _EUNITS, "✏️ Сколько штук магазина = 1 продажа на FunPay:")
-    def eunits_input(m): _edit_int_input(m, "units_per_sale")
 
     tg.cbq_handler(open_shop_lot, lambda c: c.data.startswith(f"{CBT.SHOP_LOT}:"))
     tg.cbq_handler(toggle, lambda c: c.data.startswith(f"{_TOGGLE}:"))
@@ -240,8 +253,6 @@ def init_shop_cp(vtx: "Vertex", *args):
     tg.msg_handler(emin_input, func=lambda m: m.text and tg.check_state(m.chat.id, m.from_user.id, _EMIN))
     tg.cbq_handler(ebuy_start, lambda c: c.data.startswith(f"{_EBUY}:"))
     tg.msg_handler(ebuy_input, func=lambda m: m.text and tg.check_state(m.chat.id, m.from_user.id, _EBUY))
-    tg.cbq_handler(eunits_start, lambda c: c.data.startswith(f"{_EUNITS}:"))
-    tg.msg_handler(eunits_input, func=lambda m: m.text and tg.check_state(m.chat.id, m.from_user.id, _EUNITS))
 
 
 BIND_TO_PRE_INIT = [init_shop_cp]

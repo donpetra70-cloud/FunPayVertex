@@ -125,6 +125,17 @@ def test_db():
     db.set_order_status("A1", "Закрыт")
     check("смена статуса -> ресинк", len(db.get_unsynced_orders()) == 1)
 
+    # mark_synced со снимком: параллельное изменение (новый статус/вылеченный лот) НЕ затирается
+    db.mark_synced("A1", status="Оплачен", lot_id=1)   # снимок устарел (статус уже «Закрыт»)
+    check("mark_synced: устаревший снимок не применился", len(db.get_unsynced_orders()) == 1)
+    db.mark_synced("A1", status="Закрыт", lot_id=1)    # свежий снимок
+    check("mark_synced: свежий снимок применился", len(db.get_unsynced_orders()) == 0)
+    db.set_order_lot("A1", 2, "Другой лот")            # самолечение сменило лот -> ресинк
+    db.mark_synced("A1", status="Закрыт", lot_id=1)    # выгрузка шла со старым лотом
+    check("mark_synced: вылеченный лот не затёрт", len(db.get_unsynced_orders()) == 1)
+    db.mark_synced("A1", status="Закрыт", lot_id=2)
+    check("mark_synced: после выгрузки нового лота — синхронизирован", len(db.get_unsynced_orders()) == 0)
+
 
 # --- mock-таблица для интеграции ---
 class FakeWorksheet:
@@ -137,6 +148,14 @@ class FakeWorksheet:
     def update_cell(self, r, c, value): self.rows[r - 2][c - 1] = value
     def clear(self): self.rows = []
     def update(self, **kw): pass
+    def batch_update(self, data, **kw):
+        # применяет [{'range': 'B5:C5'|'F5', 'values': [[...]]}] к self.rows (как gspread)
+        import re as _re
+        for item in data:
+            m = _re.match(r"([A-Z])(\d+)", item["range"])
+            col, row = ord(m.group(1)) - ord("A") + 1, int(m.group(2))
+            for i, val in enumerate(item["values"][0]):
+                self.rows[row - 2][col - 1 + i] = val
 
 
 class FakeSpreadsheet:
@@ -180,6 +199,20 @@ def test_integration():
     o1c = FakeOrder("ORD1", "660 UC, Пополнение по ID", 8.5, 1, "A", OrderStatuses.CLOSED)
     orders.register_status_change(v, o1c); orders.sync_pending_orders(v)
     check("статус обновлён в той же строке", len(rows()) == 1 and rows()[0][5] == "Закрыт")
+
+    # Самолечение ДОЕЗЖАЕТ до таблицы: заказ уже в таблице с пустым лотом, потом лот вылечился —
+    # существующая строка дозаполняется (раньше else-ветка upsert писала только статус).
+    o2 = FakeOrder("ORD2", "9999 Неизвестный товар", 1.0, 1, "C", OrderStatuses.PAID)
+    orders.register_order(v, o2); orders.sync_pending_orders(v)
+    r2 = next(r for r in rows() if r[0] == "ORD2")
+    check("заказ неизвестного лота в таблице с пустым ID лота", r2[2] is None)
+    db.upsert_lots([(777, 1013, 0, "9999 Неизвестный товар")], full_refresh=False)
+    orders.reresolve_unmatched_orders(v)
+    orders.sync_pending_orders(v)
+    r2 = next(r for r in rows() if r[0] == "ORD2")
+    check("вылеченный ID лота дозаполнен в СУЩЕСТВУЮЩЕЙ строке", r2[2] == 777)
+    check("название лота дозаполнено", r2[1] == "9999 Неизвестный товар")
+    check("дубль строки не появился", sum(1 for r in rows() if r[0] == "ORD2") == 1)
 
     # === Догон офлайн-заказов по ID (стоп на первом известном), без дат ===
     # В БД уже есть ORD1 (известный). get_sells отдаёт (свежие->старые): 2 новых, затем известный
@@ -253,6 +286,26 @@ def test_registry_memory():
     check("самолечение дозаполнило лот", healed == 1 and row2["lot_id"] == 104)
     check("вылеченный заказ помечен на ресинк в таблицу", row2["synced"] == 0)
     check("повторное самолечение идемпотентно", orders.reresolve_unmatched_orders(v) == 0)
+
+    # 6. Распроданный БОЛЕЕ КОНКРЕТНЫЙ лот побеждает активный короткий (старый 2-проходный матчер
+    #    ошибался: заказ «660 uc…» уходил активному «60 uc…», до истории дело не доходило).
+    db.upsert_lots([(105, 1013, 0, "60 UC, Пополнение по ID"),
+                    (106, 1013, 0, "660 UC, Пополнение по ID")])
+    db.upsert_lots([(105, 1013, 0, "60 UC, Пополнение по ID")])   # 106 распродан -> active=0
+    m_long = orders.resolve_order_lot(v, "660 UC, Пополнение по ID, 2 шт.")
+    check("распроданный конкретный лот побеждает активный короткий",
+          m_long["lot_id"] == 106 and not m_long["ambiguous"])
+    m_short = orders.resolve_order_lot(v, "60 UC, Пополнение по ID, 1 шт.")
+    check("короткий заказ по-прежнему уходит активному короткому лоту", m_short["lot_id"] == 105)
+
+    # 7. Переименование без ложной неоднозначности: лот 107 переименован (старое имя в истории),
+    #    лот 108 теперь носит это имя. Заказ по имени должен уйти 108 (текущее название бьёт
+    #    историческое при ничьей), а не помечаться ambiguous.
+    db.upsert_lots([(107, 1013, 0, "777 Gems"), (108, 1013, 0, "Другой товар")])
+    db.upsert_lots([(107, 1013, 0, "777 Gems Global"), (108, 1013, 0, "777 Gems")])
+    m_ren = orders.resolve_order_lot(v, "777 Gems, 1 шт.")
+    check("текущее название бьёт историческое при ничьей (без ложной неоднозначности)",
+          m_ren["lot_id"] == 108 and not m_ren["ambiguous"])
 
 
 if __name__ == "__main__":

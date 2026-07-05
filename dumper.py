@@ -255,8 +255,26 @@ def dumping_loop(vertex: Vertex):
 
 def dump(vertex: Vertex, lot_id: str, lots_table: list[FunPayAPI.types.LotShortcut]) -> tuple[bool, str]:
     """
-    Функция автоматическорго демпинга цены лота.
+    Функция автоматическорго демпинга цены лота. Обёртка с межпроцессным замком лота:
+    save_lot постит ВСЕ поля (включая secrets), и без замка репрайс демпера мог бы сохранить
+    старый слепок поверх ключей, которые ресток основного бота дописал в этот же лот.
     """
+    db = getattr(vertex, "db", None)
+    if not db:
+        return _dump_locked(vertex, lot_id, lots_table)
+    if not db.acquire_lot_lock(lot_id, "dumper", ttl=120):
+        return False, "Lot is busy (restock)"
+    try:
+        return _dump_locked(vertex, lot_id, lots_table)
+    finally:
+        try:
+            db.release_lot_lock(lot_id, "dumper")
+        except Exception:
+            logger.debug("TRACEBACK", exc_info=True)
+
+
+def _dump_locked(vertex: Vertex, lot_id: str, lots_table: list[FunPayAPI.types.LotShortcut]) -> tuple[bool, str]:
+    """Тело демпинга одного лота (замок лота уже взят вызывающим)."""
     try:
         max_raw = vertex.ADUMP_CFG.get(lot_id, "max_limit")
         min_raw = vertex.ADUMP_CFG.get(lot_id, "min_limit")
@@ -350,7 +368,18 @@ def dump(vertex: Vertex, lot_id: str, lots_table: list[FunPayAPI.types.LotShortc
             return False, note or "Price not changed"
         elif new_lot_price <= 0:
             return False, "Price is less or equals 0"
-        
+
+        # СВЕЖИЙ слепок прямо перед сохранением: save_lot постит все поля, включая secrets —
+        # пока считали цену, Авто-выдача могла продать ключ (строка secrets исчезает на FunPay),
+        # и сохранение старого слепка воскресило бы уже проданный ключ (двойная продажа).
+        lot = vertex.account.get_lot_fields(int(lot_id))
+        if lot is None:
+            return False, NOT_FOUND_NOTE
+        if lot.active is False:
+            return False, "Lot is not active"
+        if lot.price == new_lot_price:
+            return False, note or "Price not changed"
+
         lot.price = new_lot_price
         try:
             vertex.account.save_lot(lot)

@@ -122,6 +122,9 @@ def _sync_one(v, lot_id, position_id) -> bool:
 _ALERT_TS: dict[str, float] = {}
 ALERT_THROTTLE = 6 * 3600          # не повторять один и тот же алерт чаще, чем раз в N секунд
 MAX_BUYS_PER_CYCLE = 20            # страховка от рантайм-бага: не более N покупок за один проход
+LOT_LOCK_TTL = 300                 # сек; ресток держит замок лота через несколько HTTP-вызовов
+INTENT_FAIL_GRACE = 1800           # сек; pending-интент без покупки в истории старше этого = не прошла
+INTENT_MATCH_SLACK = 8 * 3600      # сек; допуск на часовые пояса при сверке created_at покупки
 
 
 def _alert(v, key: str, text: str) -> None:
@@ -165,6 +168,8 @@ def restock_lots(v) -> int:
     acc = getattr(v, "account", None)
     if not (db and shop and acc):
         return 0
+    # Сверка незавершённых интентов ДО новых трат: добор оплаченного, разблокировка «не прошедших».
+    _reconcile_intents(v)
     done = buys = 0
     for row in db.list_shop_restock_enabled():
         if buys >= MAX_BUYS_PER_CYCLE:
@@ -181,13 +186,131 @@ def restock_lots(v) -> int:
     return done
 
 
+def _intent_age(intent) -> float:
+    """Возраст интента в секундах (created_at — локальное ISO-время из db._now())."""
+    try:
+        from datetime import datetime
+        return time.time() - datetime.fromisoformat(intent["created_at"]).timestamp()
+    except Exception:
+        return 0.0
+
+
+def _purchase_epoch(p) -> float | None:
+    """created_at покупки магазина -> epoch (best-effort: ISO с 'Z'/смещением или наивное)."""
+    try:
+        from datetime import datetime
+        raw = str(p.get("created_at") or "").replace("Z", "+00:00")
+        return datetime.fromisoformat(raw).timestamp()
+    except Exception:
+        return None
+
+
+def _reconcile_intents(v) -> None:
+    """Разбирает незавершённые интенты покупок (сбой сети/БД в прошлый раз). Денег НЕ тратит:
+      * pending без purchase_id — ищет «нашу» покупку в истории магазина (та же позиция и кол-во,
+        ID которой мы ещё не знаем, создана не раньше интента с допуском на часовые пояса);
+        нашлась -> добирает коды; не нашлась и интент старше INTENT_FAIL_GRACE -> failed
+        (покупка не прошла, ресток лота разблокируется);
+      * orphan / pending с известным purchase_id — добирает коды через get_purchase.
+    Пока у лота есть открытый интент, _restock_one его НЕ покупает (максимум один незавершённый
+    интент на лот) — поэтому сверка «новая неизвестная покупка той же позиции/кол-ва» однозначна."""
+    db, shop = v.db, v.shop
+    try:
+        intents = db.get_open_purchase_intents()
+    except Exception:
+        logger.debug("TRACEBACK", exc_info=True)
+        return
+    if not intents:
+        return
+    recent = None   # история покупок магазина — грузим лениво, один раз на проход
+    for it in intents:
+        try:
+            purchase_id = it["purchase_id"]
+            if purchase_id is None:
+                # Коды этого интента могли уже доехать до буфера (краш между add_shop_keys и
+                # закрытием интента): такие ключи датированы не раньше интента — интент завершён.
+                if db.count_keys_since(it["lot_id"], it["position_id"], it["created_at"]) > 0:
+                    db.set_purchase_intent(it["id"], "done")
+                    continue
+                if recent is None:
+                    recent = shop.list_purchases(limit=50)
+                known = db.known_purchase_ids()
+                intent_epoch = time.time() - _intent_age(it)
+                candidates = []
+                for p in recent:
+                    pid = p.get("id")
+                    pos = (p.get("position") or {})
+                    if pid is None or pid in known:
+                        continue
+                    if int(pos.get("id") or 0) != int(it["position_id"]):
+                        continue
+                    if int(p.get("quantity") or 0) != int(it["quantity"]):
+                        continue
+                    pe = _purchase_epoch(p)
+                    # Отсекаем СТАРЫЕ неизвестные покупки (ручные на сайте и т.п.); допуск щедрый,
+                    # т.к. часовой пояс сервера магазина не гарантирован.
+                    if pe is not None and pe < intent_epoch - INTENT_MATCH_SLACK:
+                        continue
+                    candidates.append(p)
+                if not candidates:
+                    if _intent_age(it) > INTENT_FAIL_GRACE:
+                        db.set_purchase_intent(it["id"], "failed")
+                        _notify_ok(v, f"Сверка: покупка для лота <code>{it['lot_id']}</code> в истории "
+                                      "магазина не найдена (деньги не списаны) — ресток разблокирован.")
+                    continue
+                purchase_id = max(candidates, key=lambda p: int(p.get("id") or 0)).get("id")
+                logger.info(f"Сверка: нашёл потерянную покупку {purchase_id} "
+                            f"(лот {it['lot_id']}, позиция {it['position_id']}).")
+            # purchase_id известен: добираем коды, если их ещё нет в буфере.
+            if db.count_purchase_keys(purchase_id) == 0:
+                codes = (shop.get_purchase(purchase_id) or {}).get("products") or []
+                if not codes:
+                    continue   # история ещё не отдала коды — попробуем в следующем проходе
+                db.add_shop_keys(it["lot_id"], it["position_id"], purchase_id, codes)
+                _notify_ok(v, f"Сверка: восстановил <b>{len(codes)}</b> ключ(ей) покупки {purchase_id} "
+                              f"для лота <code>{it['lot_id']}</code> — допишу в лот в этом же цикле.")
+            db.set_purchase_intent(it["id"], "done", purchase_id=purchase_id)
+        except Exception:
+            logger.debug("TRACEBACK", exc_info=True)
+
+
 def _restock_one(v, row) -> tuple[bool, bool]:
     """Ресток одного лота. -> (пополнили_ли_FunPay, была_ли_покупка)."""
+    db = v.db
+    lot_id = row["lot_id"]
+    min_stock = row["min_stock"] or 0
+    buy_restock = row["buy_restock"] or 0
+
+    # Тумблер включён, но параметры не заданы (порог 0 => len(секретов) >= 0 всегда истинно, лот
+    # молча никогда не пополнялся бы). Панель такие больше не включает; это страховка для старых строк.
+    if min_stock < 1 or buy_restock < 1:
+        _alert(v, f"cfg_{lot_id}",
+               f"Ресток включён для лота <code>{lot_id}</code>, но не заданы порог/докупка "
+               f"(порог={min_stock}, докупка={buy_restock}). Задайте оба ≥ 1 в панели «Магазин / Ресток».")
+        return False, False
+
+    # Открытый интент = прошлая покупка в неопределённом состоянии. НЕ покупаем, пока сверка не
+    # разберётся (иначе рискуем купить дважды). Досыл буфера тоже подождёт: не смешиваем состояния.
+    if db.count_open_purchase_intents(lot_id) > 0:
+        logger.warning(f"Ресток: у лота {lot_id} незавершённая покупка — жду сверку, не покупаю.")
+        return False, False
+
+    # Межпроцессный замок: демпер не должен сохранить свой (старый) слепок лота, пока мы дописываем
+    # ключи в secrets — save_lot постит все поля, и его репрайс затёр бы нашу запись.
+    if not db.acquire_lot_lock(lot_id, "restock", ttl=LOT_LOCK_TTL):
+        logger.debug(f"Ресток: лот {lot_id} занят демпером — пропуск до следующего цикла")
+        return False, False
+    try:
+        return _restock_one_locked(v, row, min_stock, buy_restock)
+    finally:
+        db.release_lot_lock(lot_id, "restock")
+
+
+def _restock_one_locked(v, row, min_stock: int, buy_restock: int) -> tuple[bool, bool]:
+    """Тело рестока одного лота (замок лота уже взят вызывающим)."""
     db, shop, acc = v.db, v.shop, v.account
     lot_id = row["lot_id"]
     position_id = row["position_id"]
-    min_stock = row["min_stock"] or 0
-    buy_restock = row["buy_restock"] or 0
 
     lot_fields = acc.get_lot_fields(int(lot_id))
     if lot_fields is None:
@@ -206,7 +329,7 @@ def _restock_one(v, row) -> tuple[bool, bool]:
         return False, False
 
     current = _secrets_lines(lot_fields.fields.get("secrets", ""))
-    if len(current) >= min_stock or buy_restock < 1:
+    if len(current) >= min_stock:
         return False, False
 
     # 2) Проверка баланса и цены.
@@ -223,32 +346,69 @@ def _restock_one(v, row) -> tuple[bool, bool]:
                f"(нужно ~{cost:.3f}, на балансе {balance:.3f}). Пополните баланс — ресток возобновится сам.")
         return False, False
 
-    # 3) Покупка. Раздельные алерты по причине; привязка НЕ удаляется -> ресток сам возобновится.
+    # 3) Покупка. Интент пишется ДО POST: если ответ потеряется, сверка найдёт покупку в истории
+    #    магазина и доберёт коды — повторной покупки (двойного списания) не будет.
+    intent_id = db.add_purchase_intent(lot_id, position_id, buy_restock)
     try:
         purchase = shop.purchase(position_id, buy_restock)
     except ShopAPIError as e:
-        if e.code == "insufficient_products":
-            _alert(v, f"dpgame_no_stock_{position_id}",
-                   f"Закончился сток DPGame по позиции {position_id} — не могу пополнить лот "
-                   f"<code>{lot_id}</code>. Добавьте ключи — ресток возобновится сам.")
-        elif e.code == "insufficient_balance":
-            _alert(v, "dpgame_no_balance",
-                   f"Закончился баланс DPGame — не могу пополнить лот <code>{lot_id}</code>. "
-                   "Пополните баланс — ресток возобновится сам.")
+        # Неоднозначный исход: сетевой сбой ИЛИ 5xx (шлюз/сервер мог провести покупку и потерять
+        # ответ — классика двойного списания). Интент остаётся pending — лот заблокирован от новых
+        # покупок, сверка найдёт покупку в истории или спишет интент по grace.
+        if e.code == "network_error" or (e.status is not None and e.status >= 500):
+            _alert(v, f"netfail_{lot_id}",
+                   f"Покупка DPGame для лота <code>{lot_id}</code>: сбой ({e.code or e.status}), "
+                   "результат неизвестен. Повторно НЕ покупаю — сверю с историей покупок в следующем цикле.")
         else:
-            _alert(v, f"buyerr_{lot_id}", f"Ошибка покупки DPGame для лота <code>{lot_id}</code>: {e}")
+            # Сервер разобрал запрос и отказал (4xx / прикладной код) — покупки точно не было.
+            db.set_purchase_intent(intent_id, "failed")
+            if e.code == "insufficient_products":
+                _alert(v, f"dpgame_no_stock_{position_id}",
+                       f"Закончился сток DPGame по позиции {position_id} — не могу пополнить лот "
+                       f"<code>{lot_id}</code>. Добавьте ключи — ресток возобновится сам.")
+            elif e.code == "insufficient_balance":
+                _alert(v, "dpgame_no_balance",
+                       f"Закончился баланс DPGame — не могу пополнить лот <code>{lot_id}</code>. "
+                       "Пополните баланс — ресток возобновится сам.")
+            else:
+                _alert(v, f"buyerr_{lot_id}", f"Ошибка покупки DPGame для лота <code>{lot_id}</code>: {e}")
         return False, False
 
+    purchase_id = purchase.get("id")
     codes = purchase.get("products") or []
     if not codes:
-        logger.warning(f"Ресток: покупка для лота {lot_id} вернула 0 кодов")
+        # Куплено, но кодов в ответе нет (аномалия API). С purchase_id сверка доберёт их через
+        # get_purchase; без него интент остаётся pending — доберём по истории.
+        if purchase_id is not None:
+            db.set_purchase_intent(intent_id, "orphan", purchase_id=purchase_id)
+        logger.warning(f"Ресток: покупка для лота {lot_id} вернула 0 кодов — доберу сверкой")
         return False, True
 
     # 4) БУФЕР ПЕРВЫМ — деньги потрачены, коды не теряем.
-    db.add_shop_keys(lot_id, position_id, purchase.get("id"), codes)
+    try:
+        db.add_shop_keys(lot_id, position_id, purchase_id, codes)
+        db.set_purchase_intent(intent_id, "done", purchase_id=purchase_id)
+    except Exception:
+        # Деньги потрачены, а буфер не записался: интент с purchase_id -> orphan, сверка доберёт
+        # коды через get_purchase. Громкий алерт вместо тихой потери.
+        logger.debug("TRACEBACK", exc_info=True)
+        if purchase_id is not None:
+            db.set_purchase_intent(intent_id, "orphan", purchase_id=purchase_id)
+        _alert(v, f"buffail_{lot_id}",
+               f"Купил ключи для лота <code>{lot_id}</code> (покупка {purchase_id}), но не смог записать "
+               "их в буфер БД! Коды доберу из истории покупок в следующем цикле.")
+        return False, True
 
-    # 5) Дописать в FunPay (+реактивация) и пометить выданными.
-    appended = _flush_buffer(v, lot_id, lot_fields)
+    # 5) Дописать в FunPay: СВЕЖИЙ слепок лота. Старый пережил несколько HTTP-вызовов — за это время
+    #    Авто-выдача могла продать ключ (строка secrets исчезает на FunPay), и сохранение старого
+    #    слепка воскресило бы проданный ключ (двойная продажа). Дозаписываем строго в конец.
+    fresh = acc.get_lot_fields(int(lot_id))
+    if fresh is None:
+        _alert(v, f"refetch_{lot_id}",
+               f"Лот <code>{lot_id}</code> не перечитался после покупки — ключи в буфере, "
+               "дошлю в следующем цикле.")
+        return False, True
+    appended = _flush_buffer(v, lot_id, fresh)
     return appended, True
 
 
