@@ -532,7 +532,7 @@ def deliver_goods(c: Vertex, e: NewOrderEvent, *args):
             delivery_text = delivery_text.replace("$product", "\n".join(products).replace("\\n", "\n"))
     except Exception as exc:
         logger.error(f"Произошла ошибка при получении товаров для заказа $YELLOW{e.order.id}: {str(exc)}$RESET")
-        logger.debug("TRACEBACK", exc)
+        logger.debug("TRACEBACK", exc_info=True)
         setattr(e, "error", 1)
         setattr(e, "error_text", f"Произошла ошибка при получении товаров для заказа {e.order.id}: {str(exc)}")
         return

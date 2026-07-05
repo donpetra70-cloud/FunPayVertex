@@ -75,6 +75,10 @@ class CLILoggerFormatter(logging.Formatter):
         msg = add_colors(msg)
         msg = msg.replace("$RESET", LOG_COLORS[record.levelno])
         record.msg = msg
+        # getMessage() уже подставил %-аргументы в msg. Если не обнулить args, внутренний
+        # Formatter применит их ПОВТОРНО к строке уже без %s -> TypeError -> запись МОЛЧА
+        # теряется (raiseExceptions=False). Из-за этого пропадали логи вида logger.info("...%s", x).
+        record.args = None
         log_format = CLI_LOG_FORMAT.replace("$RESET", Style.RESET_ALL + LOG_COLORS[record.levelno])
         formatter = logging.Formatter(log_format, CLI_TIME_FORMAT)
         return formatter.format(record)
@@ -91,6 +95,7 @@ class FileLoggerFormatter(logging.Formatter):
         msg = record.getMessage()
         msg = CLEAR_RE.sub("", msg)
         record.msg = msg
+        record.args = None   # см. комментарий в CLILoggerFormatter: иначе %-аргументы применяются дважды
         formatter = logging.Formatter(FILE_LOG_FORMAT, FILE_TIME_FORMAT)
         return formatter.format(record)
 

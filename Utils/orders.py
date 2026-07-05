@@ -243,6 +243,21 @@ def catch_up_missed_orders(v: "Vertex") -> int:
     try:
         if db.orders_count() == 0:
             logger.info("Догон: БД пуста — границы нет, историю не тяну (учёт с новых заказов).")
+            # Говорим об этом владельцу ЯВНО: пустая БД = продажи до этого момента в учёт не попадут
+            # (иначе это выглядит как «пропуски» — см. инцидент 2026-07-05 с ручной очисткой таблицы).
+            tg = getattr(v, "telegram", None)
+            if tg:
+                try:
+                    from tg_bot.utils import NotificationTypes
+                    tg.send_notification(
+                        "ℹ️ <b>Учёт заказов: БД пуста — начинаю с чистого листа.</b>\n\n"
+                        "Историю продаж не тяну (нет границы «докуда дошли в прошлый раз»). "
+                        "Заказы, проданные ДО этого момента, в БД/таблицу не попадут. "
+                        "Учёт пойдёт с первого нового заказа.",
+                        notification_type=NotificationTypes.critical,
+                    )
+                except Exception:
+                    logger.debug("TRACEBACK", exc_info=True)
             return 0
     except Exception:
         logger.debug("TRACEBACK", exc_info=True)
