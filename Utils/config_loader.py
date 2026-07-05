@@ -164,6 +164,7 @@ def load_main_config(config_path: str):
             "dumperInterval": "any",     # пауза демпера между проходами, сек (анти-429)
             "dumperLotDelay": "any",     # пауза демпера между лотами, сек (анти-429)
             "raiseDelay": "any",         # пауза между поднятиями категорий, сек (анти-429)
+            "dumperStartDelay": "any",   # пауза демпера перед стартом, сек (анти-429 при запуске)
         }
     }
 
@@ -181,7 +182,8 @@ def load_main_config(config_path: str):
     # Темп демпера (анти-429): для старых конфигов досоздаём ключи с дефолтами.
     # Демпер перечитывает [Other] каждый проход — значения можно менять без рестарта.
     if "Other" in config.sections():
-        for _k, _dv in (("dumperInterval", "90"), ("dumperLotDelay", "1.0"), ("raiseDelay", "10")):
+        for _k, _dv in (("dumperInterval", "90"), ("dumperLotDelay", "1.0"), ("raiseDelay", "10"),
+                        ("dumperStartDelay", "600")):
             if _k not in config["Other"]:
                 config.set("Other", _k, _dv)
                 _shop_changed = True

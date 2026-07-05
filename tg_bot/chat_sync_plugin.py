@@ -693,7 +693,14 @@ class ChatSync:
                     chat_info = v.account.get_chat(chat_id)
                     if chat_info and chat_info.looking_link:
                         lot_id = chat_info.looking_link.split("=")[-1]
-                        v.update_lots_and_categories()
+                        # Полный профиль (тяжёлый запрос) тянем, только если TG-профиль старше
+                        # 10 минут: новый чат приходит ровно в моменты всплеска активности
+                        # (заказ + сообщения + поднятия), и лишний запрос ловил 429. Для выбора
+                        # категории темы слегка устаревший список лотов безвреден.
+                        import datetime as _dt
+                        last = getattr(v, "last_telegram_lots_update", None)
+                        if not last or (_dt.datetime.now() - last).total_seconds() > 600:
+                            v.update_lots_and_categories()
                         for subcat, lots in v.tg_profile.get_sorted_lots(2).items():
                             if lot_id in [str(lot) for lot in lots]:
                                 category_id = subcat.category.id
@@ -712,7 +719,22 @@ class ChatSync:
         if not events_list:
             return
         tags = " " + " ".join([f"<a href='tg://user?id={i}'>{SPECIAL_SYMBOL}</a>" for i in self.tg.authorized_users])
-        thread_id = self.threads[str(chat_id)]
+        # Тему мог создавать ПАРАЛЛЕЛЬНЫЙ поток (два сообщения нового чата почти одновременно):
+        # дожидаемся результата, иначе KeyError ронял поток и сообщение терялось для топика.
+        if str(chat_id) not in self.threads:
+            waited = 0.0
+            while waited < 30:
+                with self._topics_lock:
+                    creating = str(chat_id) in self._creating_topics
+                if str(chat_id) in self.threads or not creating:
+                    break
+                time.sleep(0.5)
+                waited += 0.5
+        thread_id = self.threads.get(str(chat_id))
+        if thread_id is None:
+            logger.warning(f"{LOGGER_PREFIX} Тема для чата {chat_id} ({chat_name}) не создалась — "
+                           "сообщение не ушло в топик (история чата доедет при создании темы).")
+            return
         text = ""
         last_message_author_id = -1
         last_by_bot = False

@@ -161,6 +161,30 @@ def dumping_loop(vertex: Vertex):
     Запускает бесконечный цикл авто-демпинга.
     """
     logger.info(f"{Fore.CYAN}Dumping loop started{Style.RESET_ALL}")
+
+    # Отложенный старт ([Other] dumperStartDelay, дефолт 600с): при одновременном запуске с
+    # основным ботом оба процесса бомбят FunPay (профиль, категории, поднятия) и ловят шторм 429 —
+    # демпер уступает старт боту. Heartbeat пишем сразу и каждые ~60с, чтобы мониторинг здоровья
+    # не счёл демпер мёртвым во время паузы. Применяется и при рестарте демпера (в т.ч. после
+    # падения) — это осознанная цена за спокойный старт.
+    try:
+        start_delay = max(0, int(float(vertex.MAIN_CFG["Other"].get("dumperStartDelay", 600))))
+    except (TypeError, ValueError):
+        start_delay = 600
+    if start_delay:
+        logger.info(f"{Fore.CYAN}Пауза перед стартом демпинга: {start_delay} сек "
+                    f"(анти-429 при одновременном старте с ботом){Style.RESET_ALL}")
+        waited = 0
+        while waited < start_delay:
+            if getattr(vertex, "db", None):
+                try:
+                    vertex.db.set_meta("dumper_heartbeat_ts", str(int(time.time())))
+                except Exception:
+                    logger.debug("TRACEBACK", exc_info=True)
+            step = min(60, start_delay - waited)
+            time.sleep(step)
+            waited += step
+
     sleep_time, lot_delay = 90, 1.0
     while True:
         try:
