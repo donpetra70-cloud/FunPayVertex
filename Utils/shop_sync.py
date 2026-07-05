@@ -166,7 +166,7 @@ def _enforce_autoprice(v, lot_id, shop_price: float, dump_row) -> bool:
             acc.save_lot(lot)
             logger.info(f"$MAGENTAShop: лот {lot_id} поднят до безубытка {cur} -> {floor} "
                         f"(закупка {floor_cost}, наценка {markup or '0'}%)")
-            _notify_ok(v, f"Закупка подорожала: цена лота <code>{lot_id}</code> поднята "
+            _notify_ok(v, f"Закупка подорожала: цена лота {_lot_ref(v, lot_id, lot)} поднята "
                           f"<b>{cur} → {floor}</b> (закупка {floor_cost}, наценка "
                           f"{markup or '0'}%) — защита от продажи в минус.")
             return True
@@ -187,7 +187,7 @@ def _enforce_autoprice(v, lot_id, shop_price: float, dump_row) -> bool:
             acc.save_lot(lot)
             logger.info(f"$MAGENTAShop: лот {lot_id} снижен вслед за закупкой {cur} -> {target} "
                         f"(закупка {shop_price}, наценка {markup or '0'}%)")
-            _notify_ok(v, f"Закупка подешевела: цена лота <code>{lot_id}</code> снижена "
+            _notify_ok(v, f"Закупка подешевела: цена лота {_lot_ref(v, lot_id, lot)} снижена "
                           f"<b>{cur} → {target}</b> (закупка {shop_price}, наценка "
                           f"{markup or '0'}%) — дорогие ключи распроданы.")
             return True
@@ -246,6 +246,36 @@ def _notify_ok(v, text: str) -> None:
 
 def _secrets_lines(text) -> list[str]:
     return [s for s in (text or "").split("\n") if s.strip()]
+
+
+def _lot_title(v, lot_id, lot_fields=None) -> str:
+    """Человекочитаемое название лота для уведомлений: из формы лота (summary ru/en),
+    иначе из названия в настройках демпинга, иначе пустая строка."""
+    try:
+        if lot_fields is not None:
+            t = (lot_fields.fields.get("fields[summary][ru]")
+                 or lot_fields.fields.get("fields[summary][en]") or "").strip()
+            if t:
+                return t
+        row = v.db.get_dumping_lot(lot_id)
+        if row is not None and (row["name"] or "").strip():
+            return str(row["name"]).strip()
+    except Exception:
+        logger.debug("TRACEBACK", exc_info=True)
+    return ""
+
+
+def _lot_ref(v, lot_id, lot_fields=None) -> str:
+    """«<code>id</code> (Название)» для уведомлений; без названия — просто id."""
+    title = _lot_title(v, lot_id, lot_fields)
+    if title:
+        try:
+            from tg_bot.utils import escape
+            title = escape(title)
+        except Exception:
+            pass
+        return f"<code>{lot_id}</code> ({title})"
+    return f"<code>{lot_id}</code>"
 
 
 def _fields_complete(lot_fields) -> bool:
@@ -601,5 +631,22 @@ def _flush_buffer(v, lot_id, lot_fields) -> bool:
 
     db.mark_shop_keys_delivered(to_mark)
     logger.info(f"$GREENРесток: лот {lot_id} пополнен на {len(to_append)} ключ(ей) (проверено).")
-    _notify_ok(v, f"Лот <code>{lot_id}</code> пополнен на <b>{len(to_append)}</b> ключ(ей) из DPGame.")
+
+    # Стоимость дозакупа для уведомления — из закупочных цен дописанных ключей.
+    cost_note = ""
+    try:
+        appended_set = set(to_append)
+        costs = [k["unit_cost"] for k in pending
+                 if k["code"] in appended_set and k["unit_cost"] is not None]
+        if costs:
+            total = sum(costs)
+            if len(set(costs)) == 1:
+                cost_note = f" (цена покупки: {len(costs)} × {costs[0]:g} = <b>{total:g}</b>)"
+            else:
+                cost_note = f" (цена покупки: <b>{total:g}</b>)"
+    except Exception:
+        logger.debug("TRACEBACK", exc_info=True)
+
+    _notify_ok(v, f"Лот {_lot_ref(v, lot_id, lot_fields)} пополнен на <b>{len(to_append)}</b> "
+                  f"ключ(ей) из DPGame{cost_note}.")
     return True

@@ -315,11 +315,13 @@ class _FakeLot:
     """Мок LotFields: живой словарь fields + свойства active/price + edit_fields.
     offer_id/csrf_token — как в реальной полной форме offerEdit (страховка _fields_complete)."""
     def __init__(self, lot_id, secrets="", auto_delivery="on", active=True, price=None,
-                 complete_form=True):
+                 complete_form=True, title=None):
         self.lot_id = lot_id
         self.fields = {"secrets": secrets, "auto_delivery": auto_delivery}
         if complete_form:
             self.fields.update({"offer_id": str(lot_id), "csrf_token": "tok"})
+        if title:
+            self.fields["fields[summary][ru]"] = title
         self.active = active
         self.price = price
 
@@ -331,9 +333,10 @@ class _FakeAccount:
     """Мок FunPay: secrets/цена коммитятся ТОЛЬКО при успешном save_lot; get_lot_fields отдаёт
     свежий лот (как реальный re-read страницы). Точно моделирует потерю записи при сбое save."""
     def __init__(self, secrets_by_lot, auto_delivery=True, save_error=False, missing=(),
-                 prices_by_lot=None, silent_drop=False, broken_form=False):
+                 prices_by_lot=None, silent_drop=False, broken_form=False, titles_by_lot=None):
         self.secrets = {int(k): v for k, v in secrets_by_lot.items()}
         self.lot_prices = {int(k): v for k, v in (prices_by_lot or {}).items()}
+        self.titles = {int(k): v for k, v in (titles_by_lot or {}).items()}
         self.auto_delivery = auto_delivery
         self.save_error = save_error
         self.silent_drop = silent_drop   # FunPay «принял» save (без ошибки), но НЕ применил форму
@@ -347,7 +350,8 @@ class _FakeAccount:
             return None
         return _FakeLot(lid, secrets=self.secrets.get(lid, ""),
                         auto_delivery="on" if self.auto_delivery else "", active=True,
-                        price=self.lot_prices.get(lid), complete_form=not self.broken_form)
+                        price=self.lot_prices.get(lid), complete_form=not self.broken_form,
+                        title=self.titles.get(lid))
 
     def save_lot(self, lot_fields):
         self.save_calls += 1
@@ -597,9 +601,13 @@ def test_restock():
     db = fresh_db("vtx_test_restock1.db")
     L = 700
     db.set_shop_restock(L, position_id=67, restock_enabled=1, min_stock=3, buy_restock=5)
-    acc = _FakeAccount({L: ""})
-    v = _FakeV(db, _FakeShop({67: 0.001}, balance="100"), account=acc, telegram=TG())
+    acc = _FakeAccount({L: ""}, titles_by_lot={L: "300 робуксов, Тест"})
+    tg = TG()
+    v = _FakeV(db, _FakeShop({67: 0.001}, balance="100"), account=acc, telegram=tg)
     check("restock: пополнил 1 лот", shop_sync.restock_lots(v) == 1)
+    check("уведомление: название лота и цена покупки",
+          any("300 робуксов, Тест" in t and "цена покупки" in t and "0.005" in t
+              for _, t in tg.sent))
     check("restock: 5 ключей в secrets FunPay", len(_lines(acc.secrets[L])) == 5)
     check("restock: буфер выдан (0 невыданных)", db.count_undelivered_keys(L) == 0)
     check("restock: save_lot вызван", acc.save_calls == 1)
