@@ -175,9 +175,12 @@ def test_db():
 
 class _FakeShop:
     """Мок магазина для sync_prices: position_id -> price; errors -> позиции, которые бросают ShopAPIError."""
-    def __init__(self, prices, errors=()):
+    def __init__(self, prices, errors=(), balance="100", purchase_error=None):
         self.prices = dict(prices)
         self.errors = set(errors)
+        self.balance = balance
+        self.purchase_error = purchase_error   # код ShopAPIError на purchase, или None
+        self._pid = 1000
 
     def get_position(self, position_id):
         if position_id in self.errors:
@@ -189,11 +192,71 @@ class _FakeShop:
         return [{"id": pid, "name": f"POS{pid}", "price": pr, "products_available": 100}
                 for pid, pr in self.prices.items()]
 
+    def get_me(self):
+        return {"balance": self.balance}
+
+    def purchase(self, position_id, quantity=1):
+        if self.purchase_error:
+            raise ShopAPIError(400, self.purchase_error, "err")
+        self._pid += 1
+        return {"id": self._pid, "quantity": quantity,
+                "products": [f"K{position_id}-{i}" for i in range(quantity)]}
+
+
+class _FakeLot:
+    """Мок LotFields: живой словарь fields + свойство active + edit_fields."""
+    def __init__(self, lot_id, secrets="", auto_delivery="on", active=True):
+        self.lot_id = lot_id
+        self.fields = {"secrets": secrets, "auto_delivery": auto_delivery}
+        self.active = active
+
+    def edit_fields(self, d):
+        self.fields.update(d)
+
+
+class _FakeAccount:
+    """Мок FunPay: secrets коммитятся ТОЛЬКО при успешном save_lot; get_lot_fields отдаёт свежий лот
+    (как реальный re-read страницы). Точно моделирует потерю записи при сбое save."""
+    def __init__(self, secrets_by_lot, auto_delivery=True, save_error=False, missing=()):
+        self.secrets = {int(k): v for k, v in secrets_by_lot.items()}
+        self.auto_delivery = auto_delivery
+        self.save_error = save_error
+        self.missing = set(int(x) for x in missing)
+        self.save_calls = 0
+
+    def get_lot_fields(self, lot_id):
+        lid = int(lot_id)
+        if lid in self.missing:
+            return None
+        return _FakeLot(lid, secrets=self.secrets.get(lid, ""),
+                        auto_delivery="on" if self.auto_delivery else "", active=True)
+
+    def save_lot(self, lot_fields):
+        self.save_calls += 1
+        if self.save_error:
+            raise RuntimeError("save failed")
+        self.secrets[int(lot_fields.lot_id)] = lot_fields.fields.get("secrets", "")
+
+
+def _lines(s):
+    return [x for x in (s or "").split("\n") if x.strip()]
+
+
+class TG:
+    """Мок Telegram: записывает отправленные уведомления как (notification_type, text)."""
+    def __init__(self):
+        self.sent = []
+
+    def send_notification(self, text, notification_type=None, **kw):
+        self.sent.append((notification_type, text))
+
 
 class _FakeV:
-    def __init__(self, db, shop):
+    def __init__(self, db, shop, account=None, telegram=None):
         self.db = db
         self.shop = shop
+        self.account = account
+        self.telegram = telegram
 
 
 def test_sync():
@@ -286,10 +349,87 @@ def test_panel():
     check("restock enabled -> в списке рестока", any(r["lot_id"] == 500 for r in db.list_shop_restock_enabled()))
 
 
+def test_restock():
+    print("\n=== shop_sync.restock (Часть A, моки — тратит деньги/пишет в FunPay) ===")
+    from Utils import shop_sync
+    # Каждый под-тест — своя свежая БД: restock_lots обрабатывает ВСЕ ресток-лоты в БД (верно для
+    # прода, где один реальный аккаунт знает все лоты), поэтому изолируем случаи отдельными БД.
+
+    # 1) штатный ресток: лот пуст, авто-выдача вкл -> купить buy_restock=5, дописать, реактивировать
+    db = fresh_db("vtx_test_restock1.db")
+    L = 700
+    db.set_shop_restock(L, position_id=67, restock_enabled=1, min_stock=3, buy_restock=5)
+    acc = _FakeAccount({L: ""})
+    v = _FakeV(db, _FakeShop({67: 0.001}, balance="100"), account=acc, telegram=TG())
+    check("restock: пополнил 1 лот", shop_sync.restock_lots(v) == 1)
+    check("restock: 5 ключей в secrets FunPay", len(_lines(acc.secrets[L])) == 5)
+    check("restock: буфер выдан (0 невыданных)", db.count_undelivered_keys(L) == 0)
+    check("restock: save_lot вызван", acc.save_calls == 1)
+    check("restock: достаточно ключей -> 0 покупок", shop_sync.restock_lots(v) == 0)
+    check("restock: save_lot больше не вызывался", acc.save_calls == 1)
+
+    # 2) нехватка баланса -> алерт про баланс, не покупает, привязка сохранена
+    db = fresh_db("vtx_test_restock2.db")
+    L = 701
+    db.set_shop_restock(L, position_id=67, restock_enabled=1, min_stock=3, buy_restock=5)
+    tg = TG()
+    v = _FakeV(db, _FakeShop({67: 100.0}, balance="1"), account=_FakeAccount({L: ""}), telegram=tg)
+    check("restock: нехватка баланса -> не покупает", shop_sync.restock_lots(v) == 0)
+    check("restock: алерт про баланс DPGame", any("баланс" in t.lower() for _, t in tg.sent))
+    check("restock: привязка сохранена после нехватки", db.get_shop_restock(L)["position_id"] == 67)
+
+    # 3) магазин без стока (insufficient_products) -> алерт про сток, ничего не записано
+    db = fresh_db("vtx_test_restock3.db")
+    L = 702
+    db.set_shop_restock(L, position_id=68, restock_enabled=1, min_stock=3, buy_restock=5)
+    acc = _FakeAccount({L: ""})
+    tg = TG()
+    v = _FakeV(db, _FakeShop({68: 0.001}, purchase_error="insufficient_products"), account=acc, telegram=tg)
+    shop_sync.restock_lots(v)
+    check("restock: нет стока -> алерт про сток DPGame", any("сток" in t.lower() for _, t in tg.sent))
+    check("restock: без стока secrets пуст", _lines(acc.secrets[L]) == [])
+
+    # 4) авто-выдача выключена -> алерт, лот не трогаем
+    db = fresh_db("vtx_test_restock4.db")
+    L = 703
+    db.set_shop_restock(L, position_id=67, restock_enabled=1, min_stock=3, buy_restock=5)
+    tg = TG()
+    v = _FakeV(db, _FakeShop({67: 0.001}), account=_FakeAccount({L: ""}, auto_delivery=False), telegram=tg)
+    shop_sync.restock_lots(v)
+    check("restock: авто-выдача выкл -> алерт", any("авто-выдач" in t.lower() for _, t in tg.sent))
+
+    # 5) MONEY-SAFETY: save_lot падает -> коды остаются в буфере (не потеряны), в FunPay не записаны
+    db = fresh_db("vtx_test_restock5.db")
+    L = 704
+    db.set_shop_restock(L, position_id=67, restock_enabled=1, min_stock=3, buy_restock=5)
+    acc = _FakeAccount({L: ""}, save_error=True)
+    v = _FakeV(db, _FakeShop({67: 0.001}), account=acc, telegram=TG())
+    shop_sync.restock_lots(v)
+    check("restock: save упал -> 5 кодов в буфере (оплачены, не потеряны)", db.count_undelivered_keys(L) == 5)
+    check("restock: save упал -> secrets FunPay пуст", _lines(acc.secrets[L]) == [])
+    # восстановление: save чинится -> досыл из буфера, без повторной покупки
+    acc.save_error = False
+    shop_sync.restock_lots(v)
+    check("restock: досыл из буфера после восстановления", db.count_undelivered_keys(L) == 0)
+    check("restock: ключи дописаны при досыле (5)", len(_lines(acc.secrets[L])) == 5)
+
+    # 6) дедуп: коды уже в secrets FunPay (сбой после save до пометки) -> не задваиваем
+    db = fresh_db("vtx_test_restock6.db")
+    L = 705
+    db.set_shop_restock(L, position_id=67, restock_enabled=1, min_stock=1, buy_restock=2)
+    db.add_shop_keys(L, 67, 9999, ["DUP-1", "DUP-2"])        # в буфере, delivered=0
+    acc = _FakeAccount({L: "DUP-1\nDUP-2"})                  # и УЖЕ в secrets FunPay
+    v = _FakeV(db, _FakeShop({67: 0.001}), account=acc, telegram=TG())
+    shop_sync.restock_lots(v)
+    check("restock дедуп: не задвоил (в secrets по-прежнему 2)", len(_lines(acc.secrets[L])) == 2)
+    check("restock дедуп: буфер помечен выданным", db.count_undelivered_keys(L) == 0)
+
+
 if __name__ == "__main__":
     test_client()
     test_db()
     test_sync()
     test_panel()
+    test_restock()
     print("\n" + ("ВСЕ ТЕСТЫ ПРОЙДЕНЫ ✅" if not FAILS else f"ПРОВАЛЫ ({len(FAILS)}): {FAILS}"))
     sys.exit(1 if FAILS else 0)
