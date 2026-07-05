@@ -114,7 +114,7 @@ def test_tricky_descriptions():
 def test_db():
     print("\n=== БД ===")
     db = fresh_db("vtx_test_db.db")
-    db.replace_lots([(lid, 1013, 0, t) for lid, t in REGISTRY])
+    db.upsert_lots([(lid, 1013, 0, t) for lid, t in REGISTRY])
     check("реестр лотов записан", db.lots_count() == len(REGISTRY))
     n1 = db.insert_order(order_id="A1", lot_id=1, status="Оплачен")
     n2 = db.insert_order(order_id="A1", lot_id=1, status="Оплачен")
@@ -165,7 +165,7 @@ class FakeVertex:
 def test_integration():
     print("\n=== Интеграция orders.py (mock-таблица) ===")
     db = fresh_db("vtx_test_int.db")
-    db.replace_lots([(lid, 1013, 0, t) for lid, t in REGISTRY])
+    db.upsert_lots([(lid, 1013, 0, t) for lid, t in REGISTRY])
     sheet = FakeSpreadsheet()
     v = FakeVertex(db, sheet, FakeAccount([]))
     rows = lambda: sheet.ws.rows
@@ -200,9 +200,59 @@ def test_integration():
 
     # На пустой БД догон ничего не тянет (нет границы -> не тащим всю историю).
     empty_db = fresh_db("vtx_test_catchup_empty.db")
-    empty_db.replace_lots([(lid, 1013, 0, t) for lid, t in REGISTRY])
+    empty_db.upsert_lots([(lid, 1013, 0, t) for lid, t in REGISTRY])
     ev = FakeVertex(empty_db, FakeSpreadsheet(), FakeAccount([o_new1, o_new2]))
     check("догон на пустой БД ничего не добавляет", orders.catch_up_missed_orders(ev) == 0)
+
+
+def test_registry_memory():
+    print("\n=== Реестр с памятью (распроданные лоты, история названий, самолечение NULL) ===")
+    db = fresh_db("vtx_test_registry.db")
+    sheet = FakeSpreadsheet()
+    v = FakeVertex(db, sheet, FakeAccount([]))
+
+    # Полный реестр из «профиля»: 2 лота.
+    db.upsert_lots([(101, 1013, 0, "60 UC, Пополнение кодом"),
+                    (102, 1013, 0, "HKD, Подарочная карта, 40")])
+
+    # 1. Лот 102 распродался -> пропал из профиля -> обновление реестра БЕЗ него.
+    db.upsert_lots([(101, 1013, 0, "60 UC, Пополнение кодом")])
+    check("распроданный лот НЕ удалён из реестра", db.lots_count() == 2)
+    m = orders.resolve_order_lot(v, "HKD, Подарочная карта, 40, 1 шт.")
+    check("заказ распроданного лота матчится (2-й проход)", m["lot_id"] == 102 and not m["ambiguous"])
+    m_live = orders.resolve_order_lot(v, "60 UC, Пополнение кодом")
+    check("живой активный лот матчится как раньше (1-й проход)", m_live["lot_id"] == 101)
+
+    # 2. Переименование: тот же ID, новое название. Заказ под СТАРЫМ названием матчится по истории.
+    db.upsert_lots([(101, 1013, 0, "60 UC МГНОВЕННО (код)")])
+    m_old = orders.resolve_order_lot(v, "60 UC, Пополнение кодом, 2 шт.")
+    check("старое название после переименования матчится (история)", m_old["lot_id"] == 101)
+    m_new = orders.resolve_order_lot(v, "60 UC МГНОВЕННО (код)")
+    check("новое название матчится (активный)", m_new["lot_id"] == 101)
+
+    # 3. Приоритет активного: новый активный лот с названием, которое исторически было у другого.
+    db.upsert_lots([(101, 1013, 0, "60 UC МГНОВЕННО (код)"),
+                    (103, 1013, 0, "HKD, Подарочная карта, 40")])
+    m_pri = orders.resolve_order_lot(v, "HKD, Подарочная карта, 40")
+    check("активный лот приоритетнее исторического (без ложной неоднозначности)",
+          m_pri["lot_id"] == 103 and not m_pri["ambiguous"])
+
+    # 4. Пустое обновление (сбой парсинга профиля) реестр НЕ обнуляет.
+    check("пустое обновление -> реестр не тронут", db.upsert_lots([]) == 0 and db.lots_count() == 3)
+    check("активные кандидаты уцелели", len(db.get_lot_candidates(active_only=True)) > 0)
+
+    # 5. Самолечение: заказ неизвестного лота -> NULL; лот появился в реестре -> дозаполнился + ресинк.
+    o = FakeOrder("NULL1", "2800 V-Bucks Fortnite", 12.0, 1, "B", OrderStatuses.PAID)
+    orders.register_order(v, o)
+    row = db.get_order("NULL1")
+    check("заказ неизвестного лота записан с NULL", row is not None and row["lot_id"] is None)
+    db.mark_synced("NULL1")   # имитируем «уже выгружен в таблицу с NULL»
+    db.upsert_lots([(104, 1013, 0, "2800 V-Bucks Fortnite")], full_refresh=False)
+    healed = orders.reresolve_unmatched_orders(v)
+    row2 = db.get_order("NULL1")
+    check("самолечение дозаполнило лот", healed == 1 and row2["lot_id"] == 104)
+    check("вылеченный заказ помечен на ресинк в таблицу", row2["synced"] == 0)
+    check("повторное самолечение идемпотентно", orders.reresolve_unmatched_orders(v) == 0)
 
 
 if __name__ == "__main__":
@@ -210,5 +260,6 @@ if __name__ == "__main__":
     test_tricky_descriptions()
     test_db()
     test_integration()
+    test_registry_memory()
     print("\n" + ("ВСЕ ТЕСТЫ ПРОЙДЕНЫ ✅" if not FAILS else f"ПРОВАЛЫ ({len(FAILS)}): {FAILS}"))
     sys.exit(1 if FAILS else 0)

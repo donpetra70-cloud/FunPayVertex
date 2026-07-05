@@ -58,7 +58,10 @@ def refresh_lot_registry(v: "Vertex") -> int:
             sub_id = getattr(sub, "id", None)
             sub_type = getattr(getattr(sub, "type", None), "value", None)
             rows.append((int(lot.id), sub_id, sub_type, title))
-        return db.replace_lots(rows)
+        # upsert БЕЗ удаления: распроданные/деактивированные лоты остаются в реестре (active=0),
+        # чтобы заказы за оффлайн-окно по ним по-прежнему матчились (раньше был DELETE — лоты
+        # «забывались» и заказы получали lot_id=NULL).
+        return db.upsert_lots(rows)
     except Exception as exc:
         logger.error("Не удалось обновить реестр лотов: %r", exc)
         logger.debug("TRACEBACK", exc_info=True)
@@ -67,7 +70,10 @@ def refresh_lot_registry(v: "Vertex") -> int:
 
 def resolve_order_lot(v: "Vertex", description: str) -> dict:
     """
-    Определяет ID лота по описанию заказа через реестр лотов в БД.
+    Определяет ID лота по описанию заказа через реестр лотов в БД. Два прохода:
+      1) текущие названия АКТИВНЫХ лотов (обычный живой случай — как раньше);
+      2) если не нашли — ВСЁ: неактивные (распроданные) лоты + полная история названий
+         (ловит заказы за оффлайн-окно и заказы под старым названием после переименования).
     Возвращает dict от match_lot: lot_id, title, ambiguous, tied_ids.
     """
     empty = {"lot_id": None, "title": None, "ambiguous": False, "tied_ids": []}
@@ -75,10 +81,42 @@ def resolve_order_lot(v: "Vertex", description: str) -> dict:
     if not db:
         return empty
     try:
-        candidates = [(r["lot_id"], r["title"]) for r in db.get_lots()]
+        match = match_lot(description, db.get_lot_candidates(active_only=True))
+        if match["lot_id"] is None:
+            match = match_lot(description, db.get_lot_candidates(active_only=False))
+        return match
     except Exception:
+        logger.debug("TRACEBACK", exc_info=True)
         return empty
-    return match_lot(description, candidates)
+
+
+def reresolve_unmatched_orders(v: "Vertex") -> int:
+    """
+    Самолечение: пробует заново определить лот у заказов с lot_id=NULL (после обновления реестра).
+    Как только распроданный лот вернулся в профиль (или нашёлся в истории названий), его старые
+    NULL-заказы дозаполняются и помечаются на ресинк — строка в таблице обновится по ID заказа.
+    Без Telegram-алертов (фоновая доводка). Возвращает число вылеченных заказов.
+    """
+    db = getattr(v, "db", None)
+    if not db:
+        return 0
+    try:
+        rows = db.get_unmatched_orders()
+    except Exception:
+        logger.debug("TRACEBACK", exc_info=True)
+        return 0
+    healed = 0
+    for row in rows:
+        try:
+            match = resolve_order_lot(v, row["description"])
+            if match["lot_id"] is not None and not match["ambiguous"]:
+                db.set_order_lot(row["order_id"], match["lot_id"], match["title"])
+                healed += 1
+        except Exception:
+            logger.debug("TRACEBACK", exc_info=True)
+    if healed:
+        logger.info(f"Реестр: дозаполнен ID лота у {healed} заказ(ов) — лот вернулся в реестр/историю.")
+    return healed
 
 
 def _notify_lot_unresolved(v: "Vertex", order, match: dict, notify: bool) -> None:
@@ -315,6 +353,7 @@ def lot_registry_loop(v: "Vertex") -> None:
         time.sleep(LOT_REGISTRY_INTERVAL)
         try:
             refresh_lot_registry(v)
+            reresolve_unmatched_orders(v)   # самолечение NULL-заказов, когда лот вернулся в реестр
         except Exception:
             logger.debug("TRACEBACK", exc_info=True)
 
@@ -323,6 +362,7 @@ def _startup_catchup(v: "Vertex") -> None:
     """Догон при старте (в отдельном потоке, чтобы не задерживать старт прослушки событий)."""
     try:
         catch_up_missed_orders(v)
+        reresolve_unmatched_orders(v)   # долечить NULL-заказы прошлых запусков до выгрузки
         sync_pending_orders(v)   # выгрузить и догнанные, и любые оставшиеся несинхр. заказы
     except Exception:
         logger.debug("TRACEBACK", exc_info=True)

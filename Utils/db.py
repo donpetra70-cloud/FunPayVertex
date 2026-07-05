@@ -105,7 +105,18 @@ class Database:
                     subcategory_id    INTEGER,
                     subcategory_type  INTEGER,
                     title             TEXT,
+                    active            INTEGER DEFAULT 1,
                     updated_at        TEXT
+                );
+
+                -- История названий лотов: НИКОГДА не чистится. Профиль FunPay показывает только
+                -- активные лоты, а редактирование меняет название при том же ID — история позволяет
+                -- матчеру находить лоты по распроданным/старым названиям (заказы за оффлайн-окно).
+                CREATE TABLE IF NOT EXISTS lot_titles (
+                    lot_id     INTEGER,
+                    title      TEXT,
+                    last_seen  TEXT,
+                    PRIMARY KEY (lot_id, title)
                 );
 
                 CREATE TABLE IF NOT EXISTS orders (
@@ -173,24 +184,50 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_shop_keys_pending ON shop_keys(lot_id, delivered);
                 """
             )
+            # Мягкая миграция существующих БД: колонка lots.active появилась позже.
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(lots);")}
+            if "active" not in cols:
+                conn.execute("ALTER TABLE lots ADD COLUMN active INTEGER DEFAULT 1;")
+            # Засеваем историю названий текущим реестром (разово безвредно: INSERT OR IGNORE).
+            conn.execute("INSERT OR IGNORE INTO lot_titles(lot_id, title, last_seen) "
+                         "SELECT lot_id, title, updated_at FROM lots WHERE title IS NOT NULL;")
 
     # ---------------------------------------------------------------- lots
-    def replace_lots(self, lots: Iterable[tuple[int, int | None, int | None, str]]) -> int:
+    def upsert_lots(self, lots: Iterable[tuple[int, int | None, int | None, str]],
+                    full_refresh: bool = True) -> int:
         """
-        Полностью пересобирает реестр лотов из свежего списка.
+        Обновляет реестр лотов БЕЗ удаления строк (реестр «помнит» распроданные лоты).
+
+        full_refresh=True (обычное обновление из профиля): лоты, отсутствующие в переданном списке,
+        помечаются active=0 и ОСТАЮТСЯ в реестре — профиль FunPay показывает только активные лоты,
+        а ID лота умирает лишь при реальном удалении лота (пользователь делает это редко). Раньше
+        здесь был DELETE FROM lots — из-за него распроданные за оффлайн лоты «забывались» и их
+        заказы получали lot_id=NULL.
+        full_refresh=False (досев, напр. из «Моих лотов»): только добавляет/обновляет переданные.
+
+        Каждое название дописывается в историю lot_titles (для матчинга после переименований).
         lots: итерабельный из (lot_id, subcategory_id, subcategory_type, title).
-        Возвращает кол-во записанных лотов.
+        Возвращает кол-во обработанных лотов.
         """
         now = datetime.now().isoformat(timespec="seconds")
         rows = [(int(lid), sub_id, sub_type, title, now) for lid, sub_id, sub_type, title in lots]
-        if not rows:
-            return 0
         with self._write_lock, self._connect() as conn:
-            conn.execute("DELETE FROM lots;")
+            if full_refresh:
+                if not rows:
+                    return 0   # пустой профиль = скорее сбой парсинга, чем «лотов нет» — не трогаем реестр
+                conn.execute("UPDATE lots SET active = 0;")
             conn.executemany(
-                "INSERT OR REPLACE INTO lots(lot_id, subcategory_id, subcategory_type, title, updated_at)"
-                " VALUES (?, ?, ?, ?, ?);",
+                "INSERT INTO lots(lot_id, subcategory_id, subcategory_type, title, active, updated_at) "
+                "VALUES (?, ?, ?, ?, 1, ?) "
+                "ON CONFLICT(lot_id) DO UPDATE SET subcategory_id = excluded.subcategory_id, "
+                "subcategory_type = excluded.subcategory_type, title = excluded.title, "
+                "active = 1, updated_at = excluded.updated_at;",
                 rows,
+            )
+            conn.executemany(
+                "INSERT INTO lot_titles(lot_id, title, last_seen) VALUES (?, ?, ?) "
+                "ON CONFLICT(lot_id, title) DO UPDATE SET last_seen = excluded.last_seen;",
+                [(r[0], r[3], now) for r in rows if r[3]],
             )
         return len(rows)
 
@@ -199,6 +236,17 @@ class Database:
             return conn.execute(
                 "SELECT lot_id, subcategory_id, subcategory_type, title FROM lots;"
             ).fetchall()
+
+    def get_lot_candidates(self, active_only: bool) -> list[tuple[int, str]]:
+        """Кандидаты (lot_id, title) для матчера. active_only=True — текущие названия активных лотов
+        (обычный живой случай); False — ВСЁ: все лоты реестра + полная история названий."""
+        with self._connect() as conn:
+            if active_only:
+                rows = conn.execute("SELECT lot_id, title FROM lots WHERE active = 1;").fetchall()
+            else:
+                rows = conn.execute("SELECT lot_id, title FROM lots "
+                                    "UNION SELECT lot_id, title FROM lot_titles;").fetchall()
+            return [(r["lot_id"], r["title"]) for r in rows if r["title"]]
 
     def lots_count(self) -> int:
         with self._connect() as conn:
@@ -244,11 +292,19 @@ class Database:
             )
 
     def set_order_lot(self, order_id: str, lot_id: int | None, lot_title: str | None) -> None:
+        """Проставляет лот заказу и помечает на ресинк (upsert обновит ту же строку таблицы по ID)."""
         with self._write_lock, self._connect() as conn:
             conn.execute(
-                "UPDATE orders SET lot_id = ?, lot_title = ? WHERE order_id = ?;",
+                "UPDATE orders SET lot_id = ?, lot_title = ?, synced = 0 WHERE order_id = ?;",
                 (lot_id, lot_title, str(order_id)),
             )
+
+    def get_unmatched_orders(self, limit: int = 500) -> list[sqlite3.Row]:
+        """Заказы без определённого лота (lot_id IS NULL) — для самолечения после обновления реестра."""
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT order_id, description FROM orders WHERE lot_id IS NULL LIMIT ?;", (limit,)
+            ).fetchall()
 
     def get_unsynced_orders(self, limit: int = 100) -> list[sqlite3.Row]:
         with self._connect() as conn:
