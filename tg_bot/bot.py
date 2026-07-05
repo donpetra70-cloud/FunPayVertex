@@ -326,6 +326,7 @@ class TGBot:
             self.bot.send_message(m.chat.id, utils.generate_profile_text(self.vertex),
                                   reply_markup=telebot.types.InlineKeyboardMarkup()
                                   .add(telebot.types.InlineKeyboardButton("🔄 Обновить", callback_data="update_profile"))
+                                  .add(telebot.types.InlineKeyboardButton("📦 Обновить лоты", callback_data="update_lots"))
                                   .add(telebot.types.InlineKeyboardButton("▶️ Еще", callback_data="update_adv_profile"))
                                   )
             self.bot.delete_message(new_msg.chat.id, new_msg.id)
@@ -347,6 +348,7 @@ class TGBot:
                                 c.message.id,
                                 reply_markup=telebot.types.InlineKeyboardMarkup()
                                 .add(telebot.types.InlineKeyboardButton("🔄 Обновить", callback_data="update_profile"))
+                                .add(telebot.types.InlineKeyboardButton("📦 Обновить лоты", callback_data="update_lots"))
                                 .add(telebot.types.InlineKeyboardButton("▶️ Еще", callback_data="update_adv_profile"))
                                 )
             self.bot.delete_message(new_msg.chat.id, new_msg.id)
@@ -355,6 +357,40 @@ class TGBot:
             logger.debug("TRACEBACK", exc_info=True)
             self.bot.answer_callback_query(c.id)
             return
+
+    def update_lots(self, c: CallbackQuery):
+        """
+        «📦 Обновить лоты»: перечитывает лоты/категории с FunPay и обновляет ОСНОВНОЙ профиль
+        (поднятие лотов, авто-восстановление) + TG-профиль + реестр лотов в БД (сопоставление
+        заказов) — без перезапуска бота. Раньше свежие лоты попадали только в ПУ, а поднятие
+        работало со списком, полученным при старте.
+        """
+        self.bot.answer_callback_query(c.id)
+        new_msg = self.bot.send_message(c.message.chat.id, "📦 Обновляю лоты и категории...")
+        try:
+            result = self.vertex.update_lots_and_categories(update_main_profile=True)
+        except Exception:
+            result = False
+            logger.debug("TRACEBACK", exc_info=True)
+        if not result:
+            self.bot.edit_message_text("❌ Не удалось получить лоты с FunPay — попробуйте позже.",
+                                       new_msg.chat.id, new_msg.id)
+            return
+        registry_note = ""
+        try:
+            from Utils import orders as orders_module
+            orders_module.refresh_lot_registry(self.vertex)
+            healed = orders_module.reresolve_unmatched_orders(self.vertex)
+            registry_note = "\nРеестр заказов обновлён." + \
+                            (f" Дозаполнено старых заказов: {healed}." if healed else "")
+        except Exception:
+            logger.debug("TRACEBACK", exc_info=True)
+        profile = self.vertex.profile
+        self.bot.edit_message_text(
+            f"📦 Лоты обновлены: <b>{len(profile.get_lots())}</b> лот(ов), "
+            f"<b>{len(profile.get_sorted_lots(2))}</b> подкатегорий.\n"
+            f"Поднятие и авто-восстановление уже работают с новым списком.{registry_note}",
+            new_msg.chat.id, new_msg.id)
 
     def change_cookie(self, m: telebot.types.Message):
         if len(m.text.split(" ")) == 2:
@@ -935,6 +971,7 @@ class TGBot:
 
         self.msg_handler(self.send_settings_menu, commands=["menu"], func=lambda m: m.chat.type == "private")
         self.cbq_handler(self.update_profile, lambda c: c.data == "update_profile")
+        self.cbq_handler(self.update_lots, lambda c: c.data == "update_lots")
         self.cbq_handler(self.update_adv_profile, lambda c: c.data == "update_adv_profile")
         self.msg_handler(self.send_profile, commands=["profile"])
         self.msg_handler(self.send_orders, commands=["old_orders"])

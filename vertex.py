@@ -569,12 +569,13 @@ class Vertex(object):
         """
         if not self.profile.get_lots():
             logger.info(_("crd_raise_loop_not_started"))
-            return
-
-        logger.info(_("crd_raise_loop_started"))
+            # НЕ выходим насовсем: лоты могут появиться позже — «📦 Обновить лоты» в ПУ
+            # подменяет self.profile без перезапуска, и цикл подхватит их сам.
+        else:
+            logger.info(_("crd_raise_loop_started"))
         while True:
             try:
-                if not self.MAIN_CFG["FunPay"].getboolean("autoRaise"):
+                if not self.MAIN_CFG["FunPay"].getboolean("autoRaise") or not self.profile.get_lots():
                     time.sleep(10)
                     continue
                 next_time = self.raise_lots()
@@ -669,11 +670,15 @@ class Vertex(object):
         self.run_handlers(self.pre_start_handlers, (self, ))
         self.run_handlers(self.post_stop_handlers, (self, ))
 
-    def update_lots_and_categories(self):
+    def update_lots_and_categories(self, update_main_profile: bool = False):
         """
-        Парсит лоты (для ПУ TG).
+        Парсит лоты. По умолчанию — только для ПУ TG (tg_profile, как раньше).
+        update_main_profile=True — обновляет и ОСНОВНОЙ профиль (self.profile: поднятие лотов,
+        авто-восстановление, реестр заказов): кнопка «📦 Обновить лоты» в ПУ подхватывает
+        новые/изменённые лоты без перезапуска бота.
         """
-        result = self.__update_profile(infinite_polling=False, attempts=3, update_main_profile=False)
+        result = self.__update_profile(infinite_polling=False, attempts=3,
+                                       update_main_profile=update_main_profile)
         return result
 
     def switch_msg_get_mode(self):
