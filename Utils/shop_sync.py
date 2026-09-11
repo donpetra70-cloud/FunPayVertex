@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
-"""Синхронизация с магазином (Фаза 3, Часть B: порог цены).
+"""Синхронизация с магазином DPGame: себестоимость лотов (Часть B) и авто-ресток (Часть A).
 
-Демон-цикл в ОСНОВНОМ боте: для каждого FunPay-лота, привязанного к позиции магазина
-(shop_restock.position_id), читает цену магазина (наша закупка, read-only) и пишет её в
-product_price настроек демпинга. Демпер (отдельный процесс) читает product_price живьём и держит
-цену продажи не ниже себестоимости по формуле cost-plus — рестарт не нужен, запись в FunPay здесь
-НЕ делается.
-
-Покупок здесь НЕТ (только GET /positions/{id}). Ресток с покупкой + запись в secrets — отдельный
-инкремент (Часть A).
+Демон-цикл в ОСНОВНОМ боте. product_price настроек демпинга — себестоимость лота: демпер
+(отдельный процесс) читает её живьём и держит цену продажи не ниже безубытка по формуле cost-plus;
+лоты вне демпера получают цену cost-plus отсюда (авто-цена). Откуда берётся себестоимость:
+  * лоты С рестоком — по ФАКТУ закупки: самая дорогая закупка среди ключей, которые лежат в лоте,
+    пересчитывается только при дозакупе (_flush_fresh). Продаём то, что уже купили, поэтому текущая
+    цена магазина роли не играет, а курс вниз не снижает минималку, пока дорогие ключи не проданы;
+  * лоты БЕЗ рестока (привязка только ради порога) — по цене магазина, раз в priceSyncInterval
+    (sync_prices), т.к. покупок, от которых можно считать, у них нет.
 """
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from Utils.shop_client import ShopAPIError
 logger = logging.getLogger("FPV.shop")
 
 POLL_INTERVAL_DEFAULT = 480   # 8 мин — как цикл codes_activator; щадящий темп для общего с FunPay IP
+PRICE_SYNC_INTERVAL_DEFAULT = 3600   # сек; синк цены магазина для лотов БЕЗ рестока
 POS_CACHE_TTL = 300           # сек; кэш позиций магазина живёт один проход (страховка от устаревания)
 PRICE_EPSILON = 1e-6          # не переписываем product_price при незначимой разнице цены
 WITHDRAW_COMISSION = 94       # как в демпере: вывод с FunPay отдаёт 94% от цены лота
@@ -55,15 +56,20 @@ def _poll_interval(v) -> int:
 def shop_sync_loop(v) -> None:
     """Фоновый демон. Останавливается при смене run_id (перезапуск вертекса), как process_events."""
     instance_id = getattr(v, "run_id", 0)
-    logger.info(f"$CYANShop sync запущен (Часть B: порог цены, интервал {_poll_interval(v)}с).")
+    logger.info(f"$CYANShop sync запущен (ресток каждые {_poll_interval(v)} с; цена магазина для лотов "
+                f"без рестока — каждые {_shop_cfg_int(v, 'priceSyncInterval', PRICE_SYNC_INTERVAL_DEFAULT)} с).")
     time.sleep(30)   # дать боту прогрузиться
+    last_price_sync = 0.0
     while True:
         if getattr(v, "run_id", 0) != instance_id:
             return
-        try:
-            sync_prices(v)          # Часть B: порог цены (read-only по магазину)
-        except Exception:
-            logger.debug("TRACEBACK", exc_info=True)
+        if time.time() - last_price_sync >= _shop_cfg_int(v, "priceSyncInterval",
+                                                          PRICE_SYNC_INTERVAL_DEFAULT, minimum=60):
+            try:
+                sync_prices(v)      # Часть B: цена магазина -> себестоимость лотов БЕЗ рестока
+            except Exception:
+                logger.debug("TRACEBACK", exc_info=True)
+            last_price_sync = time.time()
         try:
             restock_lots(v)         # Часть A: авто-ресток (ТРАТИТ деньги + пишет в FunPay)
         except Exception:
@@ -116,8 +122,9 @@ def _shop_stock(pos) -> int | None:
 
 
 def sync_prices(v) -> int:
-    """Один проход синхронизации цен. Возвращает число реально обновлённых лотов.
-    Открывает проход: сбрасывает кэш позиций, которым дальше пользуется restock_lots."""
+    """Один проход синка цены магазина — ТОЛЬКО для лотов, привязанных к позиции без рестока
+    (у лотов с рестоком себестоимость считается по факту закупки, см. _flush_fresh).
+    Возвращает число реально обновлённых лотов."""
     db = getattr(v, "db", None)
     shop = getattr(v, "shop", None)
     if db is None or shop is None:
@@ -125,6 +132,8 @@ def sync_prices(v) -> int:
     _reset_position_cache(v)
     updated = 0
     for row in db.list_shop_mapped():
+        if row["restock_enabled"]:
+            continue
         lot_id = row["lot_id"]
         position_id = row["position_id"]
         try:
@@ -381,6 +390,7 @@ def restock_lots(v) -> int:
     if not (db and shop and acc):
         return 0
     # Сверка незавершённых интентов ДО новых трат: добор оплаченного, разблокировка «не прошедших».
+    _reset_position_cache(v)
     _reconcile_intents(v)
     done = buys = 0
     v._shop_no_stock = []   # позиции без стока за этот проход -> один дайджест вместо алерта на лот
@@ -591,7 +601,7 @@ def _deliver_lot(v, lot_id) -> bool:
             return False
         if fresh.fields.get("auto_delivery", "") != "on":
             return False   # алерт про выключенную авто-выдачу даст следующий проход
-        return _flush_fresh(v, lot_id, fresh, shop_price=None)
+        return _flush_fresh(v, lot_id, fresh)
     except Exception:
         logger.debug("TRACEBACK", exc_info=True)
         return False
@@ -880,37 +890,72 @@ def _restock_one_locked(v, row, min_stock: int, buy_restock: int,
                "дошлю в следующем цикле.")
         return False, True
 
-    return _flush_fresh(v, lot_id, fresh, shop_price=price), True
+    return _flush_fresh(v, lot_id, fresh), True
 
 
-def _flush_fresh(v, lot_id, fresh, shop_price) -> bool:
-    """Дописывает буфер в СВЕЖИЙ слепок лота, попутно защищая от продажи в минус при дозакупе:
-    закупка могла подорожать — поднимаем цену тем же save_lot, которым дописываем ключи (лоты вне
-    демпера; демперские держит демпер). Минималка считается от максимума из текущей закупки
-    (shop_price, если известна), самого дорогого непроданного ключа и закупки ключей в буфере.
-    Только ВВЕРХ: снижение делает sync_prices, когда дорогой сток распродан. Если flush не сохранит
-    (дедуп/сбой), цену выставит ближайший проход sync_prices. True — если реально дописал."""
+def _set_floor_cost(v, lot_id, floor_cost: float, all_known: bool, dump_row) -> bool:
+    """Пишет себестоимость лота (product_price) по факту закупки. Снижение — только если закупка
+    ВСЕХ ключей в лоте известна (ручные/старые без unit_cost могут быть дорогими); повышение —
+    всегда. Без изменения ничего не пишет и не логирует. True — если записал."""
+    cur_raw = dump_row["product_price"]
+    try:
+        cur = float(cur_raw) if cur_raw not in (None, "") else None
+    except (TypeError, ValueError):
+        cur = None
+    if cur is not None:
+        if abs(cur - floor_cost) <= PRICE_EPSILON:
+            return False
+        if floor_cost < cur and not all_known:
+            logger.info(f"Shop: лот {lot_id} себестоимость НЕ снижаю {cur} -> {floor_cost}: в лоте есть "
+                        "ключи с неизвестной закупкой (ручные/старые) — распродайте или удалите их")
+            return False
+    if v.db.set_dumping_field(lot_id, "product_price", str(round(floor_cost, 6))):
+        logger.info(f"$MAGENTAShop: лот {lot_id} product_price {cur_raw} -> {round(floor_cost, 6)} "
+                    "(по закупке ключей в лоте)")
+        return True
+    return False
+
+
+def _flush_fresh(v, lot_id, fresh) -> bool:
+    """Дописывает буфер в СВЕЖИЙ слепок лота и пересчитывает СЕБЕСТОИМОСТЬ лота по факту: самая
+    дорогая закупка среди ключей, которые лежат в лоте (secrets) и дописываются сейчас (буфер).
+    Пишется в product_price — от него демпер считает минималку; лоты вне демпера получают цену
+    cost-plus тем же save_lot, которым дописываются ключи (вверх — всегда, вниз — только когда
+    закупка всех ключей известна, т.е. дорогие распроданы). Это ЕДИНСТВЕННЫЙ момент пересчёта
+    (решение пользователя): между докупками ключи только продаются, и запоздалое снижение
+    минималки убытка не даёт. Если flush не сохранит (дедуп/сбой), цену лота выставит следующая
+    докупка. True — если реально дописал."""
     db = v.db
     floor_note = None
     try:
+        max_cost, all_known = db.get_stock_costs(lot_id, _secrets_lines(fresh.fields.get("secrets", "")))
+        costs = [max_cost] if max_cost is not None else []
+        for k in db.get_undelivered_keys(lot_id):
+            if k["unit_cost"] is None:
+                all_known = False
+            else:
+                costs.append(float(k["unit_cost"]))
         dump_row = db.get_dumping_lot(lot_id)
-        if dump_row is not None and not dump_row["enabled"]:
-            cur = getattr(fresh, "price", None)
-            max_cost, _ = db.get_stock_costs(lot_id, _secrets_lines(fresh.fields.get("secrets", "")))
-            costs = [c for c in (shop_price, max_cost) if c is not None]
-            costs += [k["unit_cost"] for k in db.get_undelivered_keys(lot_id) if k["unit_cost"] is not None]
-            if cur is not None and costs:
-                floor = _min_lot_price(max(costs), dump_row["markup"])
-                if cur + 1e-9 < floor:
-                    fresh.price = floor
-                    floor_note = (cur, floor)
+        if costs and dump_row is not None:
+            floor_cost = max(costs)
+            _set_floor_cost(v, lot_id, floor_cost, all_known, dump_row)
+            if not dump_row["enabled"]:
+                cur = getattr(fresh, "price", None)
+                target = _min_lot_price(floor_cost, dump_row["markup"])
+                if cur is not None and cur + 1e-9 < target:
+                    fresh.price = target
+                    floor_note = ("Закупка подорожала", "поднята", cur, target, "защита от продажи в минус")
+                elif cur is not None and all_known and cur > target + 1e-9:
+                    fresh.price = target
+                    floor_note = ("Закупка подешевела", "снижена", cur, target, "дорогие ключи распроданы")
     except Exception:
         logger.debug("TRACEBACK", exc_info=True)
 
     appended = _flush_buffer(v, lot_id, fresh)
     if appended and floor_note:
-        _notify_ok(v, f"Закупка подорожала: цена лота <code>{lot_id}</code> поднята "
-                      f"<b>{floor_note[0]} → {floor_note[1]}</b> при дозакупе — защита от продажи в минус.")
+        head, verb, cur, target, why = floor_note
+        _notify_ok(v, f"{head}: цена лота <code>{lot_id}</code> {verb} <b>{cur} → {target}</b> "
+                      f"при дозакупе — {why}.")
     return appended
 
 

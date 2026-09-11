@@ -104,6 +104,7 @@ def load_main_config(config_path: str):
             "baseURL": "any",
             "token": "any+empty",
             "pollInterval": "any",
+            "priceSyncInterval": "any",
             "orderPollStart": "any",
             "orderPollMax": "any",
             "orderStaleAlert": "any"
@@ -177,8 +178,10 @@ def load_main_config(config_path: str):
     # отказ с возвратом): заказ опрашивается с экспоненциальной паузой orderPollStart × 2^n, но не
     # реже orderPollMax (10 -> 20 -> 40 -> 80 -> 160 -> 320 -> 360 с); orderStaleAlert — через сколько
     # секунд без кодов уведомить владельца (алерт троттлится).
+    # priceSyncInterval — как часто читать цену магазина для лотов, привязанных к позиции БЕЗ рестока
+    # (у лотов с рестоком себестоимость считается по факту закупки ключей, магазин не опрашивается).
     _shop_defaults = {"enabled": "0", "baseURL": "https://wholesale.dpgame.shop",
-                      "token": "", "pollInterval": "480",
+                      "token": "", "pollInterval": "480", "priceSyncInterval": "3600",
                       "orderPollStart": "10", "orderPollMax": "360", "orderStaleAlert": "10800"}
     if "Shop" not in config.sections():
         config.add_section("Shop")

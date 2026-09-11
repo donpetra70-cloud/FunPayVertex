@@ -1107,7 +1107,7 @@ def test_restock():
     shop_sync.restock_lots(v)
     check("кэш позиций: один get_position на проход (синк цен + ресток + покупка)",
           shop.position_calls == 1 and shop.charges == 1 and len(_lines(acc.secrets[L])) == 5)
-    shop_sync.sync_prices(v)
+    shop_sync.restock_lots(v)
     check("кэш позиций: новый проход перечитывает позицию", shop.position_calls == 2)
 
     # 23) троттлинг алертов переживает рестарт (отметка в meta БД, а не в памяти процесса)
@@ -1118,6 +1118,73 @@ def test_restock():
     shop_sync._ALERT_TS.clear()          # «рестарт»: память процесса пуста, БД та же
     check("троттлинг: после рестарта повтор всё ещё подавлен", shop_sync._throttle_ok(v, "t_key") is False)
     check("троттлинг: отметка в meta БД", db.get_meta("alert_ts:t_key") is not None)
+
+    # ---- себестоимость по факту закупки (решение пользователя: считать только при докупе)
+    # 24) демперский лот: product_price = самая дорогая закупка среди ключей В ЛОТЕ; магазин
+    #     подешевел -> не снижаем, пока дорогие ключи не проданы; неизвестная закупка блокирует
+    #     снижение, но не повышение; цену FunPay демперского лота ресток не трогает
+    db = fresh_db("vtx_test_restock24.db")
+    L = 724
+    db.set_shop_restock(L, position_id=96, restock_enabled=1, min_stock=3, buy_restock=2)
+    db.add_dumping_lot(L)
+    db.set_dumping_field(L, "enabled", "1")
+    db.set_dumping_field(L, "product_price", "0.005")   # старое значение от синка по цене магазина
+    acc = _FakeAccount({L: ""}, prices_by_lot={L: 1.0})
+    shop = _FakeShop({96: 0.004})
+    v = _FakeV(db, shop, account=acc, telegram=TG())
+    pp = lambda: float(db.get_dumping_lot(L)["product_price"])
+    shop_sync.restock_lots(v)                       # купили 2 по 0.004
+    check("себестоимость: после докупа = фактическая закупка (0.004, не 0.005 магазина)", pp() == 0.004)
+    check("себестоимость: демперский лот — цену FunPay ресток не трогает", acc.lot_prices[L] == 1.0)
+    shop.prices[96] = 0.002                         # магазин подешевел
+    shop_sync.restock_lots(v)                       # в лоте 2 по 0.004 (< 3) -> докуп 2 по 0.002
+    check("себестоимость: курс вниз, дорогие ключи ещё в лоте -> остаётся 0.004",
+          pp() == 0.004 and len(_lines(acc.secrets[L])) == 4)
+    acc.secrets[L] = "\n".join(_lines(acc.secrets[L])[2:])   # проданы 2 старых (FunPay выдаёт сверху)
+    shop_sync.restock_lots(v)                       # 2 по 0.002 (< 3) -> докуп 2 по 0.002
+    check("себестоимость: дорогие проданы -> снижена до 0.002", pp() == 0.002)
+    acc.secrets[L] = "MANUAL-1"                     # ручной ключ с неизвестной закупкой
+    shop.prices[96] = 0.001
+    shop_sync.restock_lots(v)                       # докуп 2 по 0.001
+    check("себестоимость: неизвестная закупка блокирует снижение (остаётся 0.002)", pp() == 0.002)
+    acc.secrets[L] = "MANUAL-1"
+    shop.prices[96] = 0.01
+    shop_sync.restock_lots(v)                       # докуп 2 по 0.01
+    check("себестоимость: неизвестная закупка не мешает повышению (0.01)", pp() == 0.01)
+
+    # 25) синк цены магазина лоты с рестоком не трогает (позиция не читается, product_price цел)
+    db = fresh_db("vtx_test_restock25.db")
+    L = 725
+    db.set_shop_restock(L, position_id=97, restock_enabled=1, min_stock=3, buy_restock=2)
+    db.add_dumping_lot(L)
+    db.set_dumping_field(L, "product_price", "0.5")
+    shop = _FakeShop({97: 0.3})
+    v = _FakeV(db, shop, account=_FakeAccount({L: ""}), telegram=TG())
+    shop_sync.sync_prices(v)
+    check("синк цен: лот с рестоком пропущен (позиция не читалась, product_price не тронут)",
+          shop.position_calls == 0 and db.get_dumping_lot(L)["product_price"] == "0.5")
+
+    # 26) лот ВНЕ демпера с рестоком: цена FunPay снижается при докупе, когда дорогие ключи
+    #     распроданы и закупка всех известна (раньше это делал только периодический синк)
+    db = fresh_db("vtx_test_restock26.db")
+    L = 726
+    db.set_shop_restock(L, position_id=98, restock_enabled=1, min_stock=3, buy_restock=2)
+    db.add_dumping_lot(L)
+    db.set_dumping_field(L, "enabled", "0")
+    db.set_dumping_field(L, "markup", "10")
+    acc = _FakeAccount({L: ""}, prices_by_lot={L: 9.0})
+    shop = _FakeShop({98: 2.65})
+    tg = TG()
+    v = _FakeV(db, shop, account=acc, telegram=tg)
+    shop_sync.restock_lots(v)                       # 2 по 2.65: цель 3.11, цена 9.0 выше -> снижена
+    check("авто-цена@докуп: снижена до безубытка 3.11", acc.lot_prices[L] == 3.11
+          and any("снижена" in t and "дозакупе" in t for _, t in tg.sent))
+    shop.prices[98] = 2.0
+    shop_sync.restock_lots(v)                       # в лоте 2 по 2.65 -> докуп 2 по 2.0
+    check("авто-цена@докуп: дорогие ключи в лоте -> цена не снижена", acc.lot_prices[L] == 3.11)
+    acc.secrets[L] = "\n".join(_lines(acc.secrets[L])[2:])   # дорогие проданы
+    shop_sync.restock_lots(v)                       # докуп 2 по 2.0 -> цель 2.35
+    check("авто-цена@докуп: дорогие проданы -> снижена до 2.35", acc.lot_prices[L] == 2.35)
 
 
 if __name__ == "__main__":
