@@ -15,13 +15,14 @@ from __future__ import annotations
 import logging
 import math
 import time
-from threading import Thread
+from threading import Thread, Event
 
 from Utils.shop_client import ShopAPIError
 
 logger = logging.getLogger("FPV.shop")
 
 POLL_INTERVAL_DEFAULT = 480   # 8 мин — как цикл codes_activator; щадящий темп для общего с FunPay IP
+POS_CACHE_TTL = 300           # сек; кэш позиций магазина живёт один проход (страховка от устаревания)
 PRICE_EPSILON = 1e-6          # не переписываем product_price при незначимой разнице цены
 WITHDRAW_COMISSION = 94       # как в демпере: вывод с FunPay отдаёт 94% от цены лота
 
@@ -41,6 +42,7 @@ def start_shop_sync(v) -> None:
     if getattr(v, "shop", None) is None:
         return
     Thread(target=shop_sync_loop, args=(v,), daemon=True).start()
+    Thread(target=order_wait_loop, args=(v,), daemon=True).start()
 
 
 def _poll_interval(v) -> int:
@@ -74,12 +76,53 @@ def shop_sync_loop(v) -> None:
         time.sleep(_poll_interval(v))
 
 
+def _reset_position_cache(v) -> None:
+    """Открывает новый проход: позиции магазина будут перечитаны заново."""
+    v._shop_pos_cache = {}
+
+
+def _position(v, position_id) -> dict:
+    """Позиция магазина с кэшем на проход: sync_prices и restock_lots в одном проходе читают одну
+    позицию ОДИН раз (раньше — 2-3 раза). Кэш сбрасывает sync_prices в начале прохода; TTL —
+    страховка на случай длинного прохода или вызова вне цикла."""
+    cache = getattr(v, "_shop_pos_cache", None)
+    if cache is None:
+        cache = v._shop_pos_cache = {}
+    key = int(position_id)
+    hit = cache.get(key)
+    if hit is not None and time.time() - hit[0] < POS_CACHE_TTL:
+        return hit[1]
+    pos = v.shop.get_position(key) or {}
+    cache[key] = (time.time(), pos)
+    return pos
+
+
+def _shop_stock(pos) -> int | None:
+    """Сколько штук позиции можно купить сейчас. None — магазин не сообщил либо позиция
+    always_in_stock (под заказ с фондированным шлюзом / операторская) — ограничения нет.
+    Иначе available_quantity (под заказ: сколько купить можно прямо сейчас) или products_available
+    (локальный пул кодов)."""
+    if not pos or pos.get("always_in_stock"):
+        return None
+    for key in ("available_quantity", "products_available"):
+        val = pos.get(key)
+        if val is None:
+            continue
+        try:
+            return max(0, int(val))
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
 def sync_prices(v) -> int:
-    """Один проход синхронизации цен. Возвращает число реально обновлённых лотов."""
+    """Один проход синхронизации цен. Возвращает число реально обновлённых лотов.
+    Открывает проход: сбрасывает кэш позиций, которым дальше пользуется restock_lots."""
     db = getattr(v, "db", None)
     shop = getattr(v, "shop", None)
     if db is None or shop is None:
         return 0
+    _reset_position_cache(v)
     updated = 0
     for row in db.list_shop_mapped():
         lot_id = row["lot_id"]
@@ -97,7 +140,7 @@ def sync_prices(v) -> int:
 def _sync_one(v, lot_id, position_id) -> bool:
     """Читает цену позиции магазина, пишет её в product_price лота (если изменилась) и держит
     ПОЛ ЦЕНЫ на самом лоте FunPay для лотов вне демпера. True — если что-то реально изменил."""
-    pos = v.shop.get_position(position_id)
+    pos = _position(v, position_id)
     try:
         price = float(pos.get("price"))
     except (TypeError, ValueError):
@@ -211,13 +254,56 @@ LOT_LOCK_TTL = 300                 # сек; ресток держит замо�
 INTENT_FAIL_GRACE = 1800           # сек; pending-интент без покупки в истории старше этого = не прошла
 INTENT_MATCH_SLACK = 8 * 3600      # сек; допуск на часовые пояса при сверке created_at покупки
 
+# Позиции «под заказ» (stock_source=external_on_demand): DPGame выкупает код у поставщика ПОСЛЕ
+# оплаты — purchase возвращает order_id и пустые products, заказ висит в processing: от десятков
+# секунд до суток, либо failed с возвратом денег. Коды ждёт ОТДЕЛЬНЫЙ поток-ожидатель
+# (order_wait_loop): опрашивает GET /orders/{id} с экспоненциальной паузой orderPollStart × 2^n,
+# но не реже orderPollMax (10 -> 20 -> 40 -> 80 -> 160 -> 320 -> 360 с ...). Счётчик опросов и
+# время следующего хранятся в интенте (БД) — после рестарта расписание продолжается, не сбрасывается.
+ORDER_POLL_START_DEFAULT = 10      # сек; первая пауза перед опросом заказа
+ORDER_POLL_MAX_DEFAULT = 360       # сек; потолок паузы между опросами
+ORDER_STALE_ALERT_DEFAULT = 10800  # сек; заказ без кодов дольше этого -> алерт владельцу (троттлится)
+ORDER_WAIT_IDLE = 60               # сек; как часто ожидатель заглядывает в БД, когда ждать нечего
+ORDER_FAILED_STATUSES = {"failed", "cancelled", "canceled", "refunded", "expired", "rejected"}
+ORDER_WAKE = Event()               # ресток будит ожидателя, когда появился новый заказ «под заказ»
+
+
+def _throttle_ok(v, key: str) -> bool:
+    """True — алерт key можно слать (с прошлого прошло >= ALERT_THROTTLE). Отметка времени хранится
+    в meta БД и переживает рестарт: раньше она жила в памяти процесса, и каждый рестарт давал волну
+    одинаковых алертов по всем позициям. Без БД (тесты/деградация) — память процесса."""
+    now = time.time()
+    db = getattr(v, "db", None)
+    last = None
+    if db is not None:
+        try:
+            last = db.get_meta(f"alert_ts:{key}")
+        except Exception:
+            logger.debug("TRACEBACK", exc_info=True)
+            db = None
+    if db is None:
+        last = _ALERT_TS.get(key, 0)
+    try:
+        last = float(last or 0)
+    except (TypeError, ValueError):
+        last = 0.0
+    if now - last < ALERT_THROTTLE:
+        return False
+    _ALERT_TS[key] = now
+    if db is not None:
+        try:
+            db.set_meta(f"alert_ts:{key}", str(int(now)))
+        except Exception:
+            logger.debug("TRACEBACK", exc_info=True)
+    return True
+
 
 def _alert(v, key: str, text: str) -> None:
-    """Троттлящийся КРИТИЧЕСКИЙ алерт владельцу (нехватка баланса/стока, сбой). Не роняет цикл."""
-    now = time.time()
-    if now - _ALERT_TS.get(key, 0) < ALERT_THROTTLE:
+    """Троттлящийся КРИТИЧЕСКИЙ алерт владельцу (нехватка баланса, сбой покупки, сломанная форма).
+    Тип critical уходит ВО ВСЕ чаты уведомлений, минуя тумблеры — только для того, что требует
+    действий владельца. Не роняет цикл."""
+    if not _throttle_ok(v, key):
         return
-    _ALERT_TS[key] = now
     logger.warning(f"Ресток: {text}")
     tg = getattr(v, "telegram", None)
     if not tg:
@@ -297,6 +383,7 @@ def restock_lots(v) -> int:
     # Сверка незавершённых интентов ДО новых трат: добор оплаченного, разблокировка «не прошедших».
     _reconcile_intents(v)
     done = buys = 0
+    v._shop_no_stock = []   # позиции без стока за этот проход -> один дайджест вместо алерта на лот
     for row in db.list_shop_restock_enabled():
         if buys >= MAX_BUYS_PER_CYCLE:
             _alert(v, "mass_buy",
@@ -309,14 +396,215 @@ def restock_lots(v) -> int:
             buys += 1 if bought else 0
         except Exception:
             logger.debug("TRACEBACK", exc_info=True)
+    try:
+        _flush_no_stock_digest(v)
+    except Exception:
+        logger.debug("TRACEBACK", exc_info=True)
     return done
 
 
-def _intent_age(intent) -> float:
+NO_STOCK_DIGEST_MAX_LINES = 30     # строк в дайджесте «нет стока»; остальное — «и ещё N»
+
+
+def _note_no_stock(v, position_id, lot_id) -> None:
+    """Запоминает позицию без стока для дайджеста в конце прохода (в лог — DEBUG, без шума)."""
+    lst = getattr(v, "_shop_no_stock", None)
+    if lst is None:
+        lst = v._shop_no_stock = []
+    lst.append((int(position_id), lot_id))
+    logger.debug(f"Ресток: позиция {position_id} (лот {lot_id}) без стока в DPGame — пропуск")
+
+
+def _flush_no_stock_digest(v) -> None:
+    """Один дайджест за проход по всем позициям без стока — типом products_alert (группа остатков),
+    а не critical во все чаты. Троттлится по НАБОРУ позиций: тот же набор — не чаще ALERT_THROTTLE,
+    изменился (кончилась ещё одна / появился сток) — новый дайджест сразу."""
+    items = getattr(v, "_shop_no_stock", None) or []
+    v._shop_no_stock = []
+    if not items:
+        return
+    positions = sorted({p for p, _ in items})
+    logger.warning(f"Ресток: нет стока DPGame по позициям {', '.join(map(str, positions))} — "
+                   f"лоты ({len(items)}) ждут пополнения магазина")
+    if not _throttle_ok(v, "no_stock:" + ",".join(map(str, positions))):
+        return
+    lines = [f"• позиция {p} → лот {_lot_ref(v, lot)}" for p, lot in items[:NO_STOCK_DIGEST_MAX_LINES]]
+    if len(items) > NO_STOCK_DIGEST_MAX_LINES:
+        lines.append(f"… и ещё {len(items) - NO_STOCK_DIGEST_MAX_LINES}")
+    _notify_ok(v, f"Нет стока DPGame по {len(positions)} позиц. — ресток этих лотов ждёт пополнения "
+                  "магазина (возобновится сам):\n" + "\n".join(lines))
+
+
+def _shop_cfg_int(v, key: str, default: int, minimum: int = 0) -> int:
+    """Целочисленный ключ [Shop] из живого конфига (правится без рестарта); дефолт при отсутствии."""
+    try:
+        return max(minimum, int(v.MAIN_CFG["Shop"].get(key, default)))
+    except Exception:
+        return default
+
+
+def _order_codes(order) -> list[str]:
+    """Коды из заказа магазина: появляются в items[].products, когда поставщик их выдал."""
+    codes: list[str] = []
+    for item in (order or {}).get("items") or []:
+        codes.extend(str(c) for c in (item.get("products") or []) if c)
+    return codes
+
+
+def _order_unit_cost(order, n_codes: int):
+    """Закупка за ключ по заказу: items[].unit_price, иначе total_price / кол-во, иначе None."""
+    try:
+        prices = [float(i.get("unit_price")) for i in (order.get("items") or [])
+                  if i.get("unit_price") not in (None, "", 0)]
+        if prices:
+            return max(prices)
+        qty = sum(int(i.get("quantity") or 0) for i in (order.get("items") or [])) or n_codes
+        return float(order.get("total_price")) / qty if qty else None
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
+def _resolve_awaiting(v, intent) -> str:
+    """Один опрос заказа «под заказ» по интенту awaiting. Денег НЕ тратит.
+    -> 'done'    коды пришли: положены в буфер, интент закрыт (дописать в FunPay — дело вызывающего);
+       'failed'  поставщик не выдал (статус failed/cancelled): деньги вернулись, интент failed,
+                 лот разблокирован — следующий проход купит заново;
+       'waiting' заказ ещё в обработке;
+       'error'   опрос не удался (сеть/магазин) — считать как waiting."""
+    db, shop = v.db, v.shop
+    lot_id, order_id, purchase_id = intent["lot_id"], intent["order_id"], intent["purchase_id"]
+    try:
+        order = shop.get_order(order_id) or {}
+    except ShopAPIError as e:
+        logger.warning(f"Ресток: заказ {order_id} (лот {lot_id}) не опросился: {e}")
+        return "error"
+    status = str(order.get("status") or "").lower()
+    codes = _order_codes(order)
+    if not codes and status == "completed" and purchase_id is not None:
+        # Заказ закрыт, но коды в items не отдались — страховка через карточку покупки.
+        try:
+            codes = [str(c) for c in (shop.get_purchase(purchase_id) or {}).get("products") or [] if c]
+        except ShopAPIError:
+            codes = []
+    if codes:
+        already = purchase_id is not None and db.count_purchase_keys(purchase_id) > 0
+        if not already:
+            db.add_shop_keys(lot_id, intent["position_id"], purchase_id, codes,
+                             unit_cost=_order_unit_cost(order, len(codes)))
+        db.set_purchase_intent(intent["id"], "done")
+        logger.info(f"$GREENРесток: заказ {order_id} (лот {lot_id}) выдал {len(codes)} код(ов) — "
+                    f"в буфере, дописываю в FunPay.")
+        return "done"
+    if status in ORDER_FAILED_STATUSES:
+        db.set_purchase_intent(intent["id"], "failed")
+        _alert(v, f"orderfail_{lot_id}",
+               f"Поставщик DPGame не выдал код по заказу <code>{order_id}</code> для лота "
+               f"<code>{lot_id}</code> (статус {status}) — деньги возвращены на баланс магазина. "
+               "Покупку повторю в следующем цикле.")
+        return "failed"
+    logger.debug(f"Ресток: заказ {order_id} (лот {lot_id}) ещё в обработке (статус {status or '?'})")
+    return "waiting"
+
+
+def _poll_delay(v, polls: int) -> int:
+    """Пауза перед следующим опросом заказа после polls уже сделанных: start × 2^polls, не выше max."""
+    start = _shop_cfg_int(v, "orderPollStart", ORDER_POLL_START_DEFAULT, minimum=1)
+    cap = _shop_cfg_int(v, "orderPollMax", ORDER_POLL_MAX_DEFAULT, minimum=start)
+    return int(min(cap, start * (2 ** max(0, min(polls, 30)))))
+
+
+def poll_awaiting_orders(v, now: float | None = None) -> float | None:
+    """Один проход ожидателя: опрашивает заказы «под заказ», у которых подошло время (next_poll_ts <=
+    now), остальные не трогает. Пришедшие коды сразу дописывает в лот FunPay; при failed интент
+    закрывается (деньги вернулись, следующий проход рестока купит заново); при ожидании — следующий
+    опрос назначается с удвоенной паузой. -> epoch ближайшего следующего опроса или None, если ждать
+    нечего. Денег НЕ тратит."""
+    db = v.db
+    now = time.time() if now is None else now
+    stale_after = _shop_cfg_int(v, "orderStaleAlert", ORDER_STALE_ALERT_DEFAULT, minimum=0)
+    next_wake: float | None = None
+    for it in db.get_awaiting_intents():
+        try:
+            if not it["order_id"]:
+                continue   # без order_id нечего опрашивать — доберёт сверка по purchase_id
+            due = it["next_poll_ts"]
+            if due is not None and due > now:
+                next_wake = due if next_wake is None else min(next_wake, due)
+                continue
+            res = _resolve_awaiting(v, it)
+            if res == "done":
+                _deliver_lot(v, it["lot_id"])
+                continue
+            if res == "failed":
+                continue
+            polls = int(it["polls"] or 0) + 1
+            delay = _poll_delay(v, polls)
+            db.schedule_intent_poll(it["id"], polls, int(now + delay))
+            logger.debug(f"Ресток: заказ {it['order_id']} (лот {it['lot_id']}) опрос #{polls} — "
+                         f"ещё в обработке, следующий через {delay} с")
+            next_wake = now + delay if next_wake is None else min(next_wake, now + delay)
+            age = _intent_age(it, now)
+            if stale_after and age > stale_after:
+                _alert(v, f"orderstale_{it['lot_id']}",
+                       f"Заказ DPGame <code>{it['order_id']}</code> для лота <code>{it['lot_id']}</code> "
+                       f"уже {int(age // 60)} мин без кодов. Ресток лота заблокирован до выдачи/отмены "
+                       "заказа (при отказе деньги вернутся сами) — проверьте его в кабинете DPGame.")
+        except Exception:
+            logger.debug("TRACEBACK", exc_info=True)
+    return next_wake
+
+
+def order_wait_loop(v) -> None:
+    """Демон-ожидатель заказов «под заказ». Просыпается по ORDER_WAKE (ресток создал новый заказ),
+    к ближайшему next_poll_ts или раз в ORDER_WAIT_IDLE. Останавливается при смене run_id."""
+    instance_id = getattr(v, "run_id", 0)
+    logger.info(f"$CYANОжидатель заказов DPGame запущен (пауза {_poll_delay(v, 0)} с × 2^n, "
+                f"потолок {_shop_cfg_int(v, 'orderPollMax', ORDER_POLL_MAX_DEFAULT)} с).")
+    while True:
+        if getattr(v, "run_id", 0) != instance_id:
+            return
+        try:
+            next_wake = poll_awaiting_orders(v)
+        except Exception:
+            logger.debug("TRACEBACK", exc_info=True)
+            next_wake = None
+        timeout = ORDER_WAIT_IDLE if next_wake is None else max(1.0, next_wake - time.time())
+        ORDER_WAKE.wait(timeout=min(timeout, ORDER_WAIT_IDLE))
+        ORDER_WAKE.clear()
+
+
+def _deliver_lot(v, lot_id) -> bool:
+    """Досыл буфера в FunPay из потока-ожидателя (пришли коды заказа «под заказ»): берёт замок
+    лота, перечитывает свежий слепок, держит пол цены и дописывает ключи. True — если дописал.
+    Не дописалось — ключи остаются в буфере, ближайший проход рестока дошлёт. Владелец замка —
+    свой ("restock_wait"): один owner должен жить в одном потоке (см. Database.acquire_lot_lock)."""
+    db = v.db
+    if not db.acquire_lot_lock(lot_id, "restock_wait", ttl=LOT_LOCK_TTL):
+        logger.debug(f"Ресток: лот {lot_id} занят (демпер/ресток) — досыл кодов заказа в следующем цикле")
+        return False
+    try:
+        fresh = v.account.get_lot_fields(int(lot_id))
+        if fresh is None:
+            _alert(v, f"refetch_{lot_id}",
+                   f"Лот <code>{lot_id}</code> не перечитался после покупки — ключи в буфере, "
+                   "дошлю в следующем цикле.")
+            return False
+        if fresh.fields.get("auto_delivery", "") != "on":
+            return False   # алерт про выключенную авто-выдачу даст следующий проход
+        return _flush_fresh(v, lot_id, fresh, shop_price=None)
+    except Exception:
+        logger.debug("TRACEBACK", exc_info=True)
+        return False
+    finally:
+        db.release_lot_lock(lot_id, "restock_wait")
+
+
+def _intent_age(intent, now: float | None = None) -> float:
     """Возраст интента в секундах (created_at — локальное ISO-время из db._now())."""
     try:
         from datetime import datetime
-        return time.time() - datetime.fromisoformat(intent["created_at"]).timestamp()
+        now = time.time() if now is None else now
+        return now - datetime.fromisoformat(intent["created_at"]).timestamp()
     except Exception:
         return 0.0
 
@@ -337,7 +625,9 @@ def _reconcile_intents(v) -> None:
         ID которой мы ещё не знаем, создана не раньше интента с допуском на часовые пояса);
         нашлась -> добирает коды; не нашлась и интент старше INTENT_FAIL_GRACE -> failed
         (покупка не прошла, ресток лота разблокируется);
-      * orphan / pending с известным purchase_id — добирает коды через get_purchase.
+      * orphan / pending с известным purchase_id — добирает коды через get_purchase;
+      * awaiting (заказ «под заказ») — НЕ трогает: их опрашивает поток-ожидатель
+        (poll_awaiting_orders) по экспоненциальному расписанию.
     Пока у лота есть открытый интент, _restock_one его НЕ покупает (максимум один незавершённый
     интент на лот) — поэтому сверка «новая неизвестная покупка той же позиции/кол-ва» однозначна."""
     db, shop = v.db, v.shop
@@ -351,6 +641,8 @@ def _reconcile_intents(v) -> None:
     recent = None   # история покупок магазина — грузим лениво, один раз на проход
     for it in intents:
         try:
+            if it["status"] == "awaiting" and it["order_id"]:
+                continue   # владелец — поток-ожидатель (poll_awaiting_orders), не дублируем опрос
             purchase_id = it["purchase_id"]
             if purchase_id is None:
                 # Коды этого интента могли уже доехать до буфера (краш между add_shop_keys и
@@ -423,8 +715,27 @@ def _restock_one(v, row) -> tuple[bool, bool]:
     # Открытый интент = прошлая покупка в неопределённом состоянии. НЕ покупаем, пока сверка не
     # разберётся (иначе рискуем купить дважды). Досыл буфера тоже подождёт: не смешиваем состояния.
     if db.count_open_purchase_intents(lot_id) > 0:
-        logger.warning(f"Ресток: у лота {lot_id} незавершённая покупка — жду сверку, не покупаю.")
+        logger.warning(f"Ресток: у лота {lot_id} незавершённая покупка (или заказ под заказ ещё "
+                       "в обработке) — жду сверку, не покупаю.")
         return False, False
+
+    # Сток магазина ДО обращения к FunPay: без стока в DPGame ресток невозможен, так что страницу
+    # лота не грузим и покупку не пробуем (раньше каждый проход был: страница FunPay + баланс +
+    # позиция + заведомо провальный POST /purchase на каждый пустой лот — кормило 429 от FunPay).
+    # Исключение — невыданные ключи в буфере: их надо дослать независимо от стока.
+    position_id = row["position_id"]
+    has_buffer = db.count_undelivered_keys(lot_id) > 0
+    try:
+        stock = _shop_stock(_position(v, position_id))
+    except Exception as e:
+        logger.warning(f"Ресток: позиция {position_id} (лот {lot_id}) не прочитана: {e}")
+        if not has_buffer:
+            return False, False
+        stock = None   # буфер дослать надо; покупка ниже сама упрётся в недоступную позицию
+    if stock is not None and stock < 1:
+        _note_no_stock(v, position_id, lot_id)
+        if not has_buffer:
+            return False, False
 
     # Межпроцессный замок: демпер не должен сохранить свой (старый) слепок лота, пока мы дописываем
     # ключи в secrets — save_lot постит все поля, и его репрайс затёр бы нашу запись.
@@ -432,13 +743,15 @@ def _restock_one(v, row) -> tuple[bool, bool]:
         logger.debug(f"Ресток: лот {lot_id} занят демпером — пропуск до следующего цикла")
         return False, False
     try:
-        return _restock_one_locked(v, row, min_stock, buy_restock)
+        return _restock_one_locked(v, row, min_stock, buy_restock, stock)
     finally:
         db.release_lot_lock(lot_id, "restock")
 
 
-def _restock_one_locked(v, row, min_stock: int, buy_restock: int) -> tuple[bool, bool]:
-    """Тело рестока одного лота (замок лота уже взят вызывающим)."""
+def _restock_one_locked(v, row, min_stock: int, buy_restock: int,
+                        stock: int | None = None) -> tuple[bool, bool]:
+    """Тело рестока одного лота (замок лота уже взят вызывающим). stock — сколько штук магазин
+    может продать сейчас (None — без ограничения): покупаем не больше этого."""
     db, shop, acc = v.db, v.shop, v.account
     lot_id = row["lot_id"]
     position_id = row["position_id"]
@@ -458,15 +771,23 @@ def _restock_one_locked(v, row, min_stock: int, buy_restock: int) -> tuple[bool,
     _flush_buffer(v, lot_id, lot_fields)
     if db.count_undelivered_keys(lot_id) > 0:
         return False, False
+    if stock is not None and stock < 1:
+        return False, False   # буфер дослан, а докупать нечего — сток магазина пуст
 
     current = _secrets_lines(lot_fields.fields.get("secrets", ""))
     if len(current) >= min_stock:
         return False, False
 
-    # 2) Проверка баланса и цены.
+    # Стока меньше докупки — берём сколько есть (раньше POST падал бы с insufficient_products и лот
+    # не пополнялся вовсе, пока магазин не наберёт полную партию).
+    if stock is not None and stock < buy_restock:
+        logger.info(f"Ресток: лот {lot_id} — в DPGame только {stock} из {buy_restock}, покупаю {stock}")
+        buy_restock = stock
+
+    # 2) Проверка баланса и цены (позиция — из кэша прохода).
     try:
         balance = float(shop.get_me().get("balance") or 0)
-        price = float(shop.get_position(position_id).get("price") or 0)
+        price = float(_position(v, position_id).get("price") or 0)
     except Exception as e:
         logger.warning(f"Ресток: не удалось получить баланс/цену DPGame (лот {lot_id}): {e}")
         return False, False
@@ -507,6 +828,17 @@ def _restock_one_locked(v, row, min_stock: int, buy_restock: int) -> tuple[bool,
 
     purchase_id = purchase.get("id")
     codes = purchase.get("products") or []
+    order_id = purchase.get("order_id")
+    if not codes and order_id:
+        # Позиция «под заказ»: деньги списаны, код магазин выкупает у поставщика (от секунд до суток).
+        # Интент -> awaiting (лот заблокирован от повторных покупок); коды ждёт поток-ожидатель
+        # (poll_awaiting_orders) с экспоненциальной паузой — первый опрос через orderPollStart с.
+        db.set_purchase_intent(intent_id, "awaiting", purchase_id=purchase_id, order_id=order_id)
+        db.schedule_intent_poll(intent_id, 0, int(time.time() + _poll_delay(v, 0)))
+        ORDER_WAKE.set()
+        logger.info(f"Ресток: лот {lot_id} — позиция под заказ, заказ {order_id} в обработке, "
+                    f"жду коды (первый опрос через {_poll_delay(v, 0)} с).")
+        return False, True
     if not codes:
         # Куплено, но кодов в ответе нет (аномалия API). С purchase_id сверка доберёт их через
         # get_purchase; без него интент остаётся pending — доберём по истории.
@@ -516,9 +848,16 @@ def _restock_one_locked(v, row, min_stock: int, buy_restock: int) -> tuple[bool,
         return False, True
 
     # 4) БУФЕР ПЕРВЫМ — деньги потрачены, коды не теряем. unit_cost — для авто-цены (снижение
-    #    продажи возможно только после распродажи ключей, купленных дороже).
+    #    продажи возможно только после распродажи ключей, купленных дороже): фактическая закупка из
+    #    ответа магазина (total_price / кол-во), а не цена из кэша.
     try:
-        db.add_shop_keys(lot_id, position_id, purchase_id, codes, unit_cost=price)
+        unit = float(purchase.get("total_price")) / (int(purchase.get("quantity") or 0) or len(codes))
+        if not unit > 0:
+            unit = price
+    except (TypeError, ValueError, ZeroDivisionError):
+        unit = price
+    try:
+        db.add_shop_keys(lot_id, position_id, purchase_id, codes, unit_cost=unit)
         db.set_purchase_intent(intent_id, "done", purchase_id=purchase_id)
     except Exception:
         # Деньги потрачены, а буфер не записался: интент с purchase_id -> orphan, сверка доберёт
@@ -541,22 +880,30 @@ def _restock_one_locked(v, row, min_stock: int, buy_restock: int) -> tuple[bool,
                "дошлю в следующем цикле.")
         return False, True
 
-    # Защита от продажи в минус при дозакупе: закупка могла подорожать — поднимаем цену тем же
-    # save_lot, которым дописываем ключи (лоты вне демпера; демперские держит демпер). Минималка
-    # учитывает и самый дорогой непроданный ключ. Только ВВЕРХ: снижение делает sync_prices,
-    # когда дорогой сток распродан. Если flush не сохранит (дедуп/сбой), цену выставит ближайший
-    # проход sync_prices.
+    return _flush_fresh(v, lot_id, fresh, shop_price=price), True
+
+
+def _flush_fresh(v, lot_id, fresh, shop_price) -> bool:
+    """Дописывает буфер в СВЕЖИЙ слепок лота, попутно защищая от продажи в минус при дозакупе:
+    закупка могла подорожать — поднимаем цену тем же save_lot, которым дописываем ключи (лоты вне
+    демпера; демперские держит демпер). Минималка считается от максимума из текущей закупки
+    (shop_price, если известна), самого дорогого непроданного ключа и закупки ключей в буфере.
+    Только ВВЕРХ: снижение делает sync_prices, когда дорогой сток распродан. Если flush не сохранит
+    (дедуп/сбой), цену выставит ближайший проход sync_prices. True — если реально дописал."""
+    db = v.db
     floor_note = None
     try:
         dump_row = db.get_dumping_lot(lot_id)
         if dump_row is not None and not dump_row["enabled"]:
             cur = getattr(fresh, "price", None)
             max_cost, _ = db.get_stock_costs(lot_id, _secrets_lines(fresh.fields.get("secrets", "")))
-            floor_cost = max(price, max_cost) if max_cost is not None else price
-            floor = _min_lot_price(floor_cost, dump_row["markup"])
-            if cur is not None and cur + 1e-9 < floor:
-                fresh.price = floor
-                floor_note = (cur, floor)
+            costs = [c for c in (shop_price, max_cost) if c is not None]
+            costs += [k["unit_cost"] for k in db.get_undelivered_keys(lot_id) if k["unit_cost"] is not None]
+            if cur is not None and costs:
+                floor = _min_lot_price(max(costs), dump_row["markup"])
+                if cur + 1e-9 < floor:
+                    fresh.price = floor
+                    floor_note = (cur, floor)
     except Exception:
         logger.debug("TRACEBACK", exc_info=True)
 
@@ -564,7 +911,7 @@ def _restock_one_locked(v, row, min_stock: int, buy_restock: int) -> tuple[bool,
     if appended and floor_note:
         _notify_ok(v, f"Закупка подорожала: цена лота <code>{lot_id}</code> поднята "
                       f"<b>{floor_note[0]} → {floor_note[1]}</b> при дозакупе — защита от продажи в минус.")
-    return appended, True
+    return appended
 
 
 def _flush_buffer(v, lot_id, lot_fields) -> bool:

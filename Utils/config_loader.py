@@ -103,7 +103,10 @@ def load_main_config(config_path: str):
             "enabled": ["0", "1"],
             "baseURL": "any",
             "token": "any+empty",
-            "pollInterval": "any"
+            "pollInterval": "any",
+            "orderPollStart": "any",
+            "orderPollMax": "any",
+            "orderStaleAlert": "any"
         },
 
         "BlockList": {
@@ -170,8 +173,13 @@ def load_main_config(config_path: str):
 
     # UPDATE Фаза 3: секция [Shop] новая — для старых конфигов досоздаём её с дефолтами ДО валидации,
     # иначе отсутствие секции уронило бы загрузку (SectionNotFoundError) у всех существующих установок.
+    # Позиции «под заказ» (DPGame выкупает код у поставщика после оплаты: от секунд до суток либо
+    # отказ с возвратом): заказ опрашивается с экспоненциальной паузой orderPollStart × 2^n, но не
+    # реже orderPollMax (10 -> 20 -> 40 -> 80 -> 160 -> 320 -> 360 с); orderStaleAlert — через сколько
+    # секунд без кодов уведомить владельца (алерт троттлится).
     _shop_defaults = {"enabled": "0", "baseURL": "https://wholesale.dpgame.shop",
-                      "token": "", "pollInterval": "480"}
+                      "token": "", "pollInterval": "480",
+                      "orderPollStart": "10", "orderPollMax": "360", "orderStaleAlert": "10800"}
     if "Shop" not in config.sections():
         config.add_section("Shop")
     _shop_changed = False

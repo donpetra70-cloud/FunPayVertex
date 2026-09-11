@@ -189,7 +189,8 @@ class Database:
                 -- потерялся (сеть), покупка НЕ повторяется — сверка находит её в истории покупок
                 -- магазина и добирает коды (иначе двойное списание или потеря оплаченных ключей).
                 -- status: pending (исход неизвестен) / done / failed (не прошла) /
-                --         orphan (куплено, но коды не добрались до буфера — добрать по purchase_id).
+                --         orphan (куплено, но коды не добрались до буфера — добрать по purchase_id) /
+                --         awaiting (куплено «под заказ»: код ещё у поставщика — опрашивать заказ order_id).
                 CREATE TABLE IF NOT EXISTS shop_purchase_intents (
                     id          INTEGER PRIMARY KEY AUTOINCREMENT,
                     lot_id      INTEGER,
@@ -197,6 +198,9 @@ class Database:
                     quantity    INTEGER,
                     status      TEXT DEFAULT 'pending',
                     purchase_id INTEGER,
+                    order_id    TEXT,
+                    polls       INTEGER DEFAULT 0,   -- awaiting: сколько раз опросили заказ (экспонента)
+                    next_poll_ts INTEGER,            -- awaiting: epoch следующего опроса (переживает рестарт)
                     created_at  TEXT,
                     resolved_at TEXT
                 );
@@ -231,6 +235,13 @@ class Database:
             kcols = {r["name"] for r in conn.execute("PRAGMA table_info(shop_keys);")}
             if kcols and "unit_cost" not in kcols:
                 conn.execute("ALTER TABLE shop_keys ADD COLUMN unit_cost REAL;")
+            # shop_purchase_intents.order_id (заказ «под заказ» в DPGame) появился позже.
+            icols = {r["name"] for r in conn.execute("PRAGMA table_info(shop_purchase_intents);")}
+            if icols and "order_id" not in icols:
+                conn.execute("ALTER TABLE shop_purchase_intents ADD COLUMN order_id TEXT;")
+            if icols and "polls" not in icols:
+                conn.execute("ALTER TABLE shop_purchase_intents ADD COLUMN polls INTEGER DEFAULT 0;")
+                conn.execute("ALTER TABLE shop_purchase_intents ADD COLUMN next_poll_ts INTEGER;")
             # Засеваем историю названий текущим реестром (разово безвредно: INSERT OR IGNORE).
             conn.execute("INSERT OR IGNORE INTO lot_titles(lot_id, title, last_seen) "
                          "SELECT lot_id, title, updated_at FROM lots WHERE title IS NOT NULL;")
@@ -629,34 +640,48 @@ class Database:
                 (int(lot_id), int(position_id), int(quantity), _now()))
             return int(cur.lastrowid)
 
-    def set_purchase_intent(self, intent_id, status: str, purchase_id=None) -> None:
-        """Обновляет исход интента (done/failed/orphan) и, если известен, ID покупки магазина."""
+    def set_purchase_intent(self, intent_id, status: str, purchase_id=None, order_id=None) -> None:
+        """Обновляет исход интента (done/failed/orphan/awaiting) и, если известны, ID покупки
+        магазина и ID заказа «под заказ». None — поле не трогаем."""
+        sets, params = ["status = ?", "resolved_at = ?"], [status, _now()]
+        if purchase_id is not None:
+            sets.append("purchase_id = ?")
+            params.append(int(purchase_id))
+        if order_id is not None:
+            sets.append("order_id = ?")
+            params.append(str(order_id))
+        params.append(int(intent_id))
         with self._write_lock, self._connect() as conn:
-            if purchase_id is None:
-                conn.execute(
-                    "UPDATE shop_purchase_intents SET status = ?, resolved_at = ? WHERE id = ?;",
-                    (status, _now(), int(intent_id)))
-            else:
-                conn.execute(
-                    "UPDATE shop_purchase_intents SET status = ?, purchase_id = ?, resolved_at = ? "
-                    "WHERE id = ?;",
-                    (status, int(purchase_id), _now(), int(intent_id)))
+            conn.execute(f"UPDATE shop_purchase_intents SET {', '.join(sets)} WHERE id = ?;", params)
+
+    def schedule_intent_poll(self, intent_id, polls: int, next_poll_ts: int) -> None:
+        """awaiting-интент: сколько опросов сделано и когда следующий (экспоненциальная пауза)."""
+        with self._write_lock, self._connect() as conn:
+            conn.execute("UPDATE shop_purchase_intents SET polls = ?, next_poll_ts = ? WHERE id = ?;",
+                         (int(polls), int(next_poll_ts), int(intent_id)))
+
+    def get_awaiting_intents(self) -> list[sqlite3.Row]:
+        """Интенты «под заказ» (коды ещё у поставщика) — для ожидателя заказов, старые первыми."""
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT * FROM shop_purchase_intents WHERE status = 'awaiting' ORDER BY id;").fetchall()
 
     def get_open_purchase_intents(self, lot_id=None) -> list[sqlite3.Row]:
-        """Незавершённые интенты (pending — исход неизвестен; orphan — куплено, коды не добраны)."""
+        """Незавершённые интенты (pending — исход неизвестен; orphan — куплено, коды не добраны;
+        awaiting — куплено «под заказ», коды ещё у поставщика)."""
         with self._connect() as conn:
             if lot_id is None:
                 return conn.execute(
-                    "SELECT * FROM shop_purchase_intents WHERE status IN ('pending','orphan') "
+                    "SELECT * FROM shop_purchase_intents WHERE status IN ('pending','orphan','awaiting') "
                     "ORDER BY id;").fetchall()
             return conn.execute(
-                "SELECT * FROM shop_purchase_intents WHERE status IN ('pending','orphan') "
+                "SELECT * FROM shop_purchase_intents WHERE status IN ('pending','orphan','awaiting') "
                 "AND lot_id = ? ORDER BY id;", (int(lot_id),)).fetchall()
 
     def count_open_purchase_intents(self, lot_id) -> int:
         with self._connect() as conn:
             return conn.execute(
-                "SELECT COUNT(*) FROM shop_purchase_intents WHERE status IN ('pending','orphan') "
+                "SELECT COUNT(*) FROM shop_purchase_intents WHERE status IN ('pending','orphan','awaiting') "
                 "AND lot_id = ?;", (int(lot_id),)).fetchone()[0]
 
     def known_purchase_ids(self) -> set[int]:

@@ -8,6 +8,7 @@
 import os
 import sys
 import tempfile
+import time
 from datetime import datetime
 
 import requests
@@ -74,8 +75,15 @@ def test_client():
             return FakeResp(200, {"success": True, "position": {"id": 42, "name": "660 UC",
                                                                 "price": 5.5, "products_available": 10}})
         if url.endswith("/api/store/positions/purchase"):
+            if json["position_id"] == 99:   # позиция «под заказ»: products пуст, order_id сверху
+                return FakeResp(200, {"success": True, "order_id": "ORD/1",
+                                      "purchase": {"id": 8, "quantity": json["quantity"], "products": []}})
             return FakeResp(200, {"success": True, "purchase": {"id": 7, "quantity": json["quantity"],
                                                                 "products": ["KEY-1", "KEY-2"]}})
+        if url.endswith("/api/orders/ORD%2F1"):
+            return FakeResp(200, {"success": True, "order_id": "ORD/1", "status": "completed",
+                                  "items": [{"position_id": 99, "quantity": 1, "status": "completed",
+                                             "unit_price": 1.5, "products": ["OD-KEY"]}]})
         if url.endswith("/api/store/catalog"):
             return FakeResp(200, {"success": True, "positions": [{"id": 42, "name": "660 UC"}], "total": 1})
         return FakeResp(404, {"success": False, "code": "not_found", "detail": "no"})
@@ -98,6 +106,14 @@ def test_client():
 
     cat = c.search_catalog("UC")
     check("search_catalog -> список позиций", isinstance(cat, list) and cat[0]["id"] == 42)
+
+    od = c.purchase(99, quantity=1)
+    check("purchase под заказ -> products пуст, order_id проброшен",
+          od.get("products") == [] and od.get("order_id") == "ORD/1" and od.get("id") == 8)
+    check("purchase обычный -> order_id отсутствует", "order_id" not in pur)
+    order = c.get_order("ORD/1")
+    check("get_order -> статус и коды в items (order_id экранирован в URL)",
+          order.get("status") == "completed" and order["items"][0]["products"] == ["OD-KEY"])
 
     # прикладная ошибка (success=false / HTTP>=400) -> ShopAPIError с кодом, БЕЗ ретраев
     def err_handler(method, url, params, json):
@@ -232,6 +248,14 @@ def test_db():
     db.set_purchase_intent(iid3, "done")
     check("orphan закрыт, purchase_id сохранён",
           db.count_open_purchase_intents(111) == 0 and 888 in db.known_purchase_ids())
+    iid4 = db.add_purchase_intent(111, 42, 5)
+    db.set_purchase_intent(iid4, "awaiting", purchase_id=778, order_id="ORD-77")
+    aw = db.get_open_purchase_intents(111)
+    check("интент awaiting -> открыт, order_id/purchase_id сохранены",
+          len(aw) == 1 and aw[0]["order_id"] == "ORD-77" and aw[0]["purchase_id"] == 778)
+    db.set_purchase_intent(iid4, "done")
+    check("awaiting -> done: закрыт, purchase_id известен",
+          db.count_open_purchase_intents(111) == 0 and 778 in db.known_purchase_ids())
 
     # --- межпроцессный замок лота (демпер vs ресток) ---
     check("замок взят", db.acquire_lot_lock(111, "dumper") is True)
@@ -259,21 +283,34 @@ class _FakeShop:
     покупку, но ответ потерялся (классика двойного списания), 'http5xx' — бэкенд провёл покупку,
     а шлюз вернул 504 (тот же риск, но ошибка приходит как HTTP-ответ, а не как сетевая)."""
     def __init__(self, prices, errors=(), balance="100", purchase_error=None,
-                 purchase_network_fail=None):
+                 purchase_network_fail=None, on_demand=(), order_polls=1, order_outcome="completed"):
         self.prices = dict(prices)
         self.errors = set(errors)
         self.balance = balance
         self.purchase_error = purchase_error   # код ShopAPIError на purchase, или None
         self.purchase_network_fail = purchase_network_fail
+        # Позиции «под заказ»: purchase отдаёт order_id и пустые products; коды появляются в заказе
+        # на order_polls-м опросе get_order (order_outcome: completed | failed | stuck).
+        self.on_demand = set(on_demand)
+        self.order_polls = order_polls
+        self.order_outcome = order_outcome
+        self.orders = {}          # order_id -> {"rec": покупка с кодами, "polls": число опросов}
+        self.order_calls = 0
+        self.stock = {}           # position_id -> products_available (по умолчанию 100)
+        self.position_calls = 0
+        self.purchase_calls = 0
+        self.refunds = 0
         self.history = []
         self.charges = 0
         self._pid = 1000
 
     def get_position(self, position_id):
+        self.position_calls += 1
         if position_id in self.errors:
             raise ShopAPIError(500, "boom", "err")
         return {"id": position_id, "name": f"POS{position_id}",
-                "price": self.prices.get(position_id), "products_available": 100}
+                "price": self.prices.get(position_id),
+                "products_available": self.stock.get(position_id, 100)}
 
     def search_catalog(self, q, limit=10, offset=0):
         return [{"id": pid, "name": f"POS{pid}", "price": pr, "products_available": 100}
@@ -283,6 +320,7 @@ class _FakeShop:
         return {"balance": self.balance}
 
     def purchase(self, position_id, quantity=1):
+        self.purchase_calls += 1
         if self.purchase_error:
             raise ShopAPIError(400, self.purchase_error, "err")
         if self.purchase_network_fail == "lost":
@@ -298,7 +336,36 @@ class _FakeShop:
             raise ShopAPIError(None, "network_error", "timeout after commit")
         if self.purchase_network_fail == "http5xx":
             raise ShopAPIError(504, None, "gateway timeout after commit")
+        if position_id in self.on_demand:
+            order_id = f"ORD-{self._pid}"
+            self.orders[order_id] = {"rec": dict(rec), "polls": 0}
+            rec["products"] = []                       # в истории кодов пока нет
+            return dict(rec, order_id=order_id)
         return dict(rec)
+
+    def get_order(self, order_id):
+        self.order_calls += 1
+        o = self.orders.get(order_id)
+        if o is None:
+            raise ShopAPIError(404, "not_found", "no order")
+        o["polls"] += 1
+        rec = o["rec"]
+        item = {"position_id": rec["position"]["id"], "quantity": rec["quantity"],
+                "unit_price": self.prices.get(rec["position"]["id"]), "status": "completed", "products": []}
+        if o["polls"] < self.order_polls or self.order_outcome == "stuck":
+            return {"order_id": order_id, "status": "processing", "items": [item]}
+        if self.order_outcome == "failed":
+            if not o.get("refunded"):
+                o["refunded"] = True
+                self.refunds += 1
+            item["status"] = "failed"
+            return {"order_id": order_id, "status": "failed", "items": [item]}
+        item["products"] = list(rec["products"])
+        for h in self.history:                          # коды теперь видны и в карточке покупки
+            if h["id"] == rec["id"]:
+                h["products"] = list(rec["products"])
+        return {"order_id": order_id, "status": "completed", "items": [item],
+                "total_price": rec["total_price"]}
 
     def list_purchases(self, limit=50, offset=0):
         out = [{k: v for k, v in p.items() if k != "products"} for p in reversed(self.history)]
@@ -343,8 +410,10 @@ class _FakeAccount:
         self.broken_form = broken_form   # страница формы отдалась урезанной (без offer_id/csrf)
         self.missing = set(int(x) for x in missing)
         self.save_calls = 0
+        self.fetch_calls = 0
 
     def get_lot_fields(self, lot_id):
+        self.fetch_calls += 1
         lid = int(lot_id)
         if lid in self.missing:
             return None
@@ -377,11 +446,13 @@ class TG:
 
 
 class _FakeV:
-    def __init__(self, db, shop, account=None, telegram=None):
+    def __init__(self, db, shop, account=None, telegram=None, shop_cfg=None):
         self.db = db
         self.shop = shop
         self.account = account
         self.telegram = telegram
+        if shop_cfg is not None:
+            self.MAIN_CFG = {"Shop": dict(shop_cfg)}
 
 
 def test_sync():
@@ -859,6 +930,194 @@ def test_restock():
     check("crash-recovery: интент закрыт по ключам в буфере", db.count_open_purchase_intents(L) == 0)
     check("crash-recovery: ключи дописаны, повторной покупки нет",
           len(_lines(acc.secrets[L])) == 2 and shop.charges == 0)
+
+    # ---- позиции «под заказ»: коды приходят не сразу (DPGame выкупает у поставщика: секунды..сутки).
+    #      Их ждёт поток-ожидатель; здесь его проход poll_awaiting_orders вызывается вручную с
+    #      управляемым временем now (без реального ожидания).
+    CFG = {"orderPollStart": "10", "orderPollMax": "360"}
+
+    # 15) экспонента: заказ создан в t0 -> опросы в t0+10, +30, +70 (10, 20, 40 с); коды на 3-м опросе
+    #     -> дописаны в FunPay из потока-ожидателя, без участия прохода рестока
+    db = fresh_db("vtx_test_restock15.db")
+    L = 715
+    db.set_shop_restock(L, position_id=90, restock_enabled=1, min_stock=3, buy_restock=5)
+    acc = _FakeAccount({L: ""}, titles_by_lot={L: "Под заказ, Тест"})
+    shop = _FakeShop({90: 0.002}, on_demand=[90], order_polls=3)
+    tg = TG()
+    v = _FakeV(db, shop, account=acc, telegram=tg, shop_cfg=CFG)
+    t0 = 1_800_000_000
+    real_time = time.time
+    time.time = lambda: float(t0)          # ресток назначает первый опрос от «сейчас»
+    try:
+        check("под заказ: проход рестока купил, но не дописал", shop_sync.restock_lots(v) == 0 and shop.charges == 1)
+    finally:
+        time.time = real_time
+    it = db.get_awaiting_intents()
+    check("под заказ: интент awaiting с order_id и первым опросом через 10 с",
+          len(it) == 1 and it[0]["order_id"] and it[0]["next_poll_ts"] == t0 + 10)
+    check("под заказ: ожидатель разбужен", shop_sync.ORDER_WAKE.is_set())
+    shop_sync.ORDER_WAKE.clear()
+    check("под заказ: до срока опроса нет, ближайший = t0+10",
+          shop_sync.poll_awaiting_orders(v, now=t0 + 5) == t0 + 10 and shop.order_calls == 0)
+    check("под заказ: опрос #1 в t0+10 -> processing, следующий через 20 с",
+          shop_sync.poll_awaiting_orders(v, now=t0 + 10) == t0 + 30 and shop.order_calls == 1)
+    check("под заказ: опрос #2 в t0+30 -> processing, следующий через 40 с",
+          shop_sync.poll_awaiting_orders(v, now=t0 + 30) == t0 + 70 and shop.order_calls == 2)
+    check("под заказ: опрос #3 -> коды пришли, ждать больше нечего",
+          shop_sync.poll_awaiting_orders(v, now=t0 + 70) is None and shop.order_calls == 3)
+    check("под заказ: 5 ключей в secrets FunPay, интент закрыт, буфер выдан",
+          len(_lines(acc.secrets[L])) == 5 and db.count_open_purchase_intents(L) == 0
+          and db.count_undelivered_keys(L) == 0)
+    mc, allk = db.get_stock_costs(L, _lines(acc.secrets[L]))
+    check("под заказ: закупка ключей из заказа (unit_price=0.002)", allk and mc == 0.002)
+    check("под заказ: уведомление о пополнении с названием лота",
+          any("Под заказ, Тест" in t and "пополнен" in t for _, t in tg.sent))
+    check("под заказ: проход рестока после доставки ничего не покупает",
+          shop_sync.restock_lots(v) == 0 and shop.charges == 1)
+
+    # 16) поставщик не выдал (failed, деньги вернулись) -> интент failed, алерт; следующий проход
+    #     рестока покупает заново
+    db = fresh_db("vtx_test_restock16.db")
+    L = 716
+    db.set_shop_restock(L, position_id=90, restock_enabled=1, min_stock=3, buy_restock=5)
+    acc = _FakeAccount({L: ""})
+    shop = _FakeShop({90: 0.002}, on_demand=[90], order_polls=1, order_outcome="failed")
+    tg = TG()
+    v = _FakeV(db, shop, account=acc, telegram=tg, shop_cfg=CFG)
+    shop_sync.restock_lots(v)
+    check("под заказ failed: опрос -> ждать нечего, ничего не дописано",
+          shop_sync.poll_awaiting_orders(v, now=time.time() + 60) is None and _lines(acc.secrets[L]) == [])
+    check("под заказ failed: возврат один, интент закрыт (failed)",
+          shop.refunds == 1 and db.count_open_purchase_intents(L) == 0)
+    check("под заказ failed: алерт про возврат денег", any("возвращены" in t for _, t in tg.sent))
+    shop.order_outcome = "completed"
+    shop_sync.restock_lots(v)
+    shop_sync.poll_awaiting_orders(v, now=time.time() + 60)
+    check("под заказ failed: следующий проход купил заново, ожидатель дописал",
+          shop.charges == 2 and len(_lines(acc.secrets[L])) == 5 and db.count_open_purchase_intents(L) == 0)
+
+    # 17) заказ висит часами: паузы удваиваются до потолка 360 с и дальше не растут; проход рестока
+    #     всё это время НЕ покупает повторно; расписание живёт в БД (переживёт рестарт)
+    db = fresh_db("vtx_test_restock17.db")
+    L = 717
+    db.set_shop_restock(L, position_id=90, restock_enabled=1, min_stock=3, buy_restock=5)
+    acc = _FakeAccount({L: ""})
+    shop = _FakeShop({90: 0.002}, on_demand=[90], order_outcome="stuck")
+    v = _FakeV(db, shop, account=acc, telegram=TG(), shop_cfg=CFG)
+    shop_sync.restock_lots(v)
+    now = float(db.get_awaiting_intents()[0]["next_poll_ts"])
+    delays = []
+    for _ in range(8):
+        nxt = shop_sync.poll_awaiting_orders(v, now=now)
+        delays.append(int(nxt - now))
+        now = nxt
+    check("экспонента: 20, 40, 80, 160, 320, 360, 360, 360", delays == [20, 40, 80, 160, 320, 360, 360, 360])
+    check("экспонента: счётчик опросов в БД", db.get_awaiting_intents()[0]["polls"] == 8)
+    check("экспонента: за всё время повторной покупки нет",
+          shop_sync.restock_lots(v) == 0 and shop.charges == 1 and _lines(acc.secrets[L]) == [])
+    shop.order_outcome = "completed"
+    shop_sync.poll_awaiting_orders(v, now=now)
+    check("экспонента: коды пришли спустя часы -> дописаны, повторной покупки нет",
+          len(_lines(acc.secrets[L])) == 5 and shop.charges == 1 and db.count_open_purchase_intents(L) == 0)
+
+    # 18) заказ без кодов дольше orderStaleAlert -> алерт владельцу (троттлится); лот заблокирован
+    db = fresh_db("vtx_test_restock18.db")
+    L = 718
+    db.set_shop_restock(L, position_id=90, restock_enabled=1, min_stock=3, buy_restock=5)
+    acc = _FakeAccount({L: ""})
+    shop = _FakeShop({90: 0.002}, on_demand=[90], order_outcome="stuck")
+    tg = TG()
+    v = _FakeV(db, shop, account=acc, telegram=tg, shop_cfg=dict(CFG, orderStaleAlert="3600"))
+    shop_sync.restock_lots(v)
+    shop_sync.poll_awaiting_orders(v, now=time.time() + 60)
+    check("завис: до порога алерта нет", not any("без кодов" in t for _, t in tg.sent))
+    v.MAIN_CFG["Shop"]["orderStaleAlert"] = "1"      # живой конфиг: порог 1 с -> уже просрочен
+    shop_sync.poll_awaiting_orders(v, now=time.time() + 3600)
+    check("завис: алерт «без кодов», покупки нет, лот заблокирован",
+          any("без кодов" in t for _, t in tg.sent) and shop.charges == 1
+          and db.count_open_purchase_intents(L) == 1)
+
+    # ---- сток магазина ДО FunPay + дайджест «нет стока» + кэш позиций + троттлинг в БД
+    from tg_bot.utils import NotificationTypes
+
+    # 19) нет стока в DPGame: FunPay не трогаем, покупку не пробуем; один дайджест за проход в группу
+    #     остатков (products_alert, не critical); повтор того же набора — не раньше ALERT_THROTTLE
+    db = fresh_db("vtx_test_restock19.db")
+    L1, L2 = 719, 720
+    db.set_shop_restock(L1, position_id=91, restock_enabled=1, min_stock=3, buy_restock=5)
+    db.set_shop_restock(L2, position_id=92, restock_enabled=1, min_stock=3, buy_restock=5)
+    acc = _FakeAccount({L1: "", L2: ""})
+    shop = _FakeShop({91: 0.001, 92: 0.001})
+    shop.stock = {91: 0, 92: 0}
+    tg = TG()
+    v = _FakeV(db, shop, account=acc, telegram=tg)
+    check("нет стока: покупок и обращений к FunPay нет",
+          shop_sync.restock_lots(v) == 0 and shop.purchase_calls == 0 and acc.fetch_calls == 0)
+    digests = [(nt, t) for nt, t in tg.sent if "Нет стока" in t]
+    check("нет стока: ОДИН дайджест на обе позиции типом products_alert",
+          len(digests) == 1 and digests[0][0] == NotificationTypes.products_alert
+          and "позиция 91" in digests[0][1] and "позиция 92" in digests[0][1]
+          and not any(nt == NotificationTypes.critical for nt, _ in tg.sent))
+    shop_sync._reset_position_cache(v)   # новый проход
+    shop_sync.restock_lots(v)
+    check("нет стока: тот же набор -> повторного дайджеста нет",
+          sum(1 for _, t in tg.sent if "Нет стока" in t) == 1 and acc.fetch_calls == 0)
+    shop.stock[92] = 100                 # одна позиция пополнилась -> набор изменился
+    shop_sync._reset_position_cache(v)
+    check("сток появился: лот 720 пополнен, лот 719 по-прежнему пропущен",
+          shop_sync.restock_lots(v) == 1 and len(_lines(acc.secrets[L2])) == 5 and acc.secrets[L1] == "")
+    check("сток появился: новый набор -> новый дайджест только по позиции 91",
+          sum(1 for _, t in tg.sent if "Нет стока" in t) == 2
+          and "позиция 92" not in [t for _, t in tg.sent if "Нет стока" in t][-1])
+
+    # 20) стока меньше докупки -> покупаем сколько есть (а не падаем на insufficient_products)
+    db = fresh_db("vtx_test_restock20.db")
+    L = 721
+    db.set_shop_restock(L, position_id=93, restock_enabled=1, min_stock=3, buy_restock=5)
+    acc = _FakeAccount({L: ""})
+    shop = _FakeShop({93: 0.001})
+    shop.stock = {93: 2}
+    v = _FakeV(db, shop, account=acc, telegram=TG())
+    check("мало стока: куплено 2 из 5 и дописано",
+          shop_sync.restock_lots(v) == 1 and shop.charges == 1 and len(_lines(acc.secrets[L])) == 2)
+    check("мало стока: закупка за ключ записана из ответа (0.001)",
+          db.get_stock_costs(L, _lines(acc.secrets[L])) == (0.001, True))
+
+    # 21) нет стока, но в буфере невыданные ключи (прошлый сбой) -> досыл в FunPay всё равно идёт
+    db = fresh_db("vtx_test_restock21.db")
+    L = 722
+    db.set_shop_restock(L, position_id=94, restock_enabled=1, min_stock=3, buy_restock=5)
+    db.add_shop_keys(L, 94, 5151, ["B-1", "B-2"])
+    acc = _FakeAccount({L: ""})
+    shop = _FakeShop({94: 0.001})
+    shop.stock = {94: 0}
+    v = _FakeV(db, shop, account=acc, telegram=TG())
+    shop_sync.restock_lots(v)
+    check("нет стока + буфер: ключи дописаны, покупки нет",
+          len(_lines(acc.secrets[L])) == 2 and shop.purchase_calls == 0 and db.count_undelivered_keys(L) == 0)
+
+    # 22) кэш позиций на проход: sync_prices + restock_lots читают позицию ОДИН раз
+    db = fresh_db("vtx_test_restock22.db")
+    L = 723
+    db.set_shop_restock(L, position_id=95, restock_enabled=1, min_stock=3, buy_restock=5)
+    acc = _FakeAccount({L: ""})
+    shop = _FakeShop({95: 0.001})
+    v = _FakeV(db, shop, account=acc, telegram=TG())
+    shop_sync.sync_prices(v)
+    shop_sync.restock_lots(v)
+    check("кэш позиций: один get_position на проход (синк цен + ресток + покупка)",
+          shop.position_calls == 1 and shop.charges == 1 and len(_lines(acc.secrets[L])) == 5)
+    shop_sync.sync_prices(v)
+    check("кэш позиций: новый проход перечитывает позицию", shop.position_calls == 2)
+
+    # 23) троттлинг алертов переживает рестарт (отметка в meta БД, а не в памяти процесса)
+    db = fresh_db("vtx_test_restock23.db")
+    v = _FakeV(db, _FakeShop({}), account=_FakeAccount({}), telegram=TG())
+    check("троттлинг: первый алерт проходит", shop_sync._throttle_ok(v, "t_key") is True)
+    check("троттлинг: повтор подавлен", shop_sync._throttle_ok(v, "t_key") is False)
+    shop_sync._ALERT_TS.clear()          # «рестарт»: память процесса пуста, БД та же
+    check("троттлинг: после рестарта повтор всё ещё подавлен", shop_sync._throttle_ok(v, "t_key") is False)
+    check("троттлинг: отметка в meta БД", db.get_meta("alert_ts:t_key") is not None)
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@
   * GET  /api/store/catalog?q=...            -> поиск позиций (для маппинга lot_id -> position_id в панели)
   * POST /api/store/positions/purchase       -> КУПИТЬ и получить ключи (ТРАТИТ баланс!) -> products: [коды]
   * GET  /api/store/purchases/{purchase_id}  -> восстановление кодов оплаченной покупки (идемпотентность)
+  * GET  /api/orders/{order_id}              -> заказ «под заказ»: статус + коды, когда поставщик их выдал
 
 ВНИМАНИЕ: purchase() списывает деньги. В инкременте №1 он НИКУДА не подключён (ни один цикл его не
 зовёт) — это только строительный блок. Реальные покупки появятся в Части A с буфером «оплаченные
@@ -106,11 +107,26 @@ class ShopClient:
         """КУПИТЬ quantity штук позиции. ТРАТИТ баланс. Возвращает объект purchase с products: [коды].
         Может поднять ShopAPIError с code in {insufficient_products, insufficient_balance, ...}.
         Сетевые сбои НЕ ретраятся (retry=False): потерянный ответ на уже проведённую покупку при
-        повторе списал бы деньги дважды — восстановление делает сверка интентов, не повтор."""
+        повторе списал бы деньги дважды — восстановление делает сверка интентов, не повтор.
+
+        Позиции «под заказ» (stock_source=external_on_demand): магазин выкупает код у поставщика
+        УЖЕ ПОСЛЕ оплаты — в ответе products пуст, а на верхнем уровне есть order_id; заказ висит в
+        processing, пока код не придёт (см. get_order). order_id пробрасываем в возвращаемый объект
+        как purchase["order_id"], чтобы ресток мог дождаться кодов."""
         data = self._request("POST", "/api/store/positions/purchase",
                              json_body={"position_id": int(position_id), "quantity": int(quantity)},
                              retry=False)
-        return data.get("purchase", {})
+        purchase = data.get("purchase", {}) or {}
+        if data.get("order_id") and isinstance(purchase, dict):
+            purchase = dict(purchase)
+            purchase["order_id"] = str(data["order_id"])
+        return purchase
+
+    def get_order(self, order_id: str) -> dict[str, Any]:
+        """Заказ магазина (покупки «под заказ»): status (processing -> completed / failed) и
+        items[].products — коды, которые появляются, когда поставщик их выдал. При failed магазин
+        возвращает деньги на баланс. Возвращает весь объект ответа (order_id, status, items, ...)."""
+        return self._request("GET", f"/api/orders/{requests.utils.quote(str(order_id), safe='')}")
 
     def get_purchase(self, purchase_id: int) -> dict[str, Any]:
         """Детали покупки, включая выданные коды products: [str] — для восстановления при сбое."""
