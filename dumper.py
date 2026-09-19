@@ -20,6 +20,7 @@ import os
 from vertex import Vertex
 from Utils.db import Database
 import Utils.exceptions as excs
+from Utils import vertex_tools
 from cachetools import TTLCache
 
 
@@ -40,6 +41,11 @@ colorama.init()
 logging.config.dictConfig(LOGGER_CONFIG)
 logging.raiseExceptions = False
 logger = logging.getLogger("dumper")
+
+# Момент старта процесса: запрос перезапуска (/restart в TG) считается актуальным, только если
+# он сделан ПОСЛЕ старта — старая метка от прошлого /restart не должна гонять демпер по кругу.
+DUMPER_START_TS = time.time()
+RESTART_META_KEY = "dumper_restart_requested"
 logger.info(f"{Fore.WHITE}{'*'*30}{Fore.CYAN} Dumper {Fore.WHITE}{'*'*30}{Style.RESET_ALL}")
 
 
@@ -145,6 +151,33 @@ def _resolve_missing_lots(vertex: Vertex, not_found: set[str], checked: set[str]
                           "настройки демпинга удалены из БД. Если лот жив, добавьте его в демпинг заново.")
 
 
+def restart_if_requested(vertex: Vertex) -> None:
+    """
+    Отложенный перезапуск демпера. /restart в TG-панели перезапускает только процесс бота
+    (os.execl), а демпер живёт отдельным процессом (PM2/bat) и его кэш категорий FunPay иначе
+    не обновляется. Бот кладёт в meta метку времени, демпер проверяет её перед каждым проходом
+    и во время паузы старта; метка новее своего старта — гасим её и перезапускаемся.
+    """
+    db = getattr(vertex, "db", None)
+    if not db:
+        return
+    try:
+        raw = db.get_meta(RESTART_META_KEY)
+        requested_at = float(raw) if raw else 0.0
+    except Exception:
+        logger.debug("TRACEBACK", exc_info=True)
+        return
+    if requested_at <= DUMPER_START_TS:
+        return
+    try:
+        db.set_meta(RESTART_META_KEY, "0")
+    except Exception:
+        logger.debug("TRACEBACK", exc_info=True)
+    logger.info(f"{Fore.CYAN}Получен запрос перезапуска из TG-панели (/restart) — перезапускаю демпер."
+                f"{Style.RESET_ALL}")
+    vertex_tools.restart_program()
+
+
 def update_configs(vertex: Vertex):
     vertex.MAIN_CFG = cfg_loader.load_main_config("configs/_main.cfg")
     # ADUMP_CFG больше НЕ перечитываем из файла: настройки демпинга теперь в БД (шим DumpingSettings
@@ -176,6 +209,7 @@ def dumping_loop(vertex: Vertex):
                     f"(анти-429 при одновременном старте с ботом){Style.RESET_ALL}")
         waited = 0
         while waited < start_delay:
+            restart_if_requested(vertex)
             if getattr(vertex, "db", None):
                 try:
                     vertex.db.set_meta("dumper_heartbeat_ts", str(int(time.time())))
@@ -188,6 +222,7 @@ def dumping_loop(vertex: Vertex):
     sleep_time, lot_delay = 90, 1.0
     while True:
         try:
+            restart_if_requested(vertex)
             update_configs(vertex)
 
             # Темп демпера — из _main.cfg [Other], перечитывается каждый проход (правится без

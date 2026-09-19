@@ -95,6 +95,10 @@ class Account:
             types.SubCategoryTypes.CURRENCY: {}
         }
 
+        self.categories_refresh_interval: int = 300
+        """Мин. пауза (сек) между дозагрузками категорий с главной FunPay (см. refresh_categories)."""
+        self.__categories_refreshed_at: float = 0.0
+
         self.__bot_character = "⁤"
         """Если сообщение начинается с этого символа, значит оно отправлено ботом."""
 
@@ -831,13 +835,25 @@ class Account:
         if not subcategories_divs:
             return user_obj
 
+        # Кэш категорий собирается один раз при старте. Если FunPay добавил новую игру/раздел
+        # (лоты в нём есть, а подкатегории в кэше нет), дозагружаем категории с главной —
+        # не чаще раза за вызов и не чаще categories_refresh_interval. Иначе лоты новой
+        # подкатегории молча выпадали из профиля до перезапуска процесса.
+        refresh_tried = False
         for i in subcategories_divs:
             subcategory_link = i.find("h3").find("a").get("href")
             subcategory_id = int(subcategory_link.split("/")[-2])
             subcategory_type = types.SubCategoryTypes.CURRENCY if "chips" in subcategory_link else \
                 types.SubCategoryTypes.COMMON
             subcategory_obj = self.get_subcategory(subcategory_type, subcategory_id)
+            if not subcategory_obj and not refresh_tried:
+                refresh_tried = True
+                if self.refresh_categories():
+                    subcategory_obj = self.get_subcategory(subcategory_type, subcategory_id)
             if not subcategory_obj:
+                title = i.find("h3").text.strip()
+                logger.warning(f"Профиль {user_id}: подкатегория «{title}» ({subcategory_id}) неизвестна, "
+                               f"её лоты пропущены до следующей дозагрузки категорий.")
                 continue
 
             offers = i.parent.find_all("a", {"class": "tc-item"})
@@ -1520,6 +1536,34 @@ class Account:
         """
         return self.__sorted_categories
 
+    def refresh_categories(self, force: bool = False) -> bool:
+        """
+        Дозагружает категории и подкатегории с главной страницы FunPay (уже известные не трогает).
+        Нужно, когда на FunPay появилась новая игра/раздел после старта процесса.
+
+        :param force: игнорировать паузу categories_refresh_interval.
+
+        :return: True, если запрос выполнен (даже если новых подкатегорий не оказалось).
+        """
+        now = time.time()
+        if not force and now - self.__categories_refreshed_at < self.categories_refresh_interval:
+            return False
+        self.__categories_refreshed_at = now
+        try:
+            response = self.method("get", "https://funpay.com", {}, {}, raise_not_200=True)
+            before = len(self.__subcategories)
+            self.__setup_categories(response.content.decode())
+            added = len(self.__subcategories) - before
+            if added:
+                logger.info(f"Категории FunPay дозагружены: новых подкатегорий — {added}.")
+            else:
+                logger.debug("Категории FunPay перечитаны: новых подкатегорий нет.")
+            return True
+        except Exception:
+            logger.warning("Не удалось дозагрузить категории FunPay с главной страницы.")
+            logger.debug("TRACEBACK", exc_info=True)
+            return False
+
     def get_subcategory(self, subcategory_type: types.SubCategoryTypes,
                         subcategory_id: int) -> types.SubCategory | None:
         """
@@ -1638,16 +1682,19 @@ class Account:
         if not games_divs:
             return
 
+        # Метод вызывается и повторно (refresh_categories): уже известные категории/подкатегории
+        # переиспользуются, а не создаются заново — на старые объекты ссылаются лоты профиля.
         for i in games_divs:
             gid = int(i.find("div", {"class": "game-title"}).get("data-id"))
             gname = i.find("a").text
             regional_games = {
-                gid: types.Category(gid, gname)
+                gid: self.__sorted_categories.get(gid) or types.Category(gid, gname)
             }
             if regional_divs := i.find("div", {"role": "group"}):
                 for btn in regional_divs.find_all("button"):
                     regional_game_id = int(btn["data-id"])
-                    regional_games[regional_game_id] = types.Category(regional_game_id, f"{gname} ({btn.text})")
+                    regional_games[regional_game_id] = self.__sorted_categories.get(regional_game_id) or \
+                        types.Category(regional_game_id, f"{gname} ({btn.text})")
 
             subcategories_divs = i.find_all("ul", {"class": "list-inline"})
             for j in subcategories_divs:
@@ -1658,12 +1705,16 @@ class Account:
                     name, link = a.text, a["href"]
                     stype = types.SubCategoryTypes.CURRENCY if "chips" in link else types.SubCategoryTypes.COMMON
                     sid = int(link.split("/")[-2])
+                    if sid in self.__sorted_subcategories[stype]:
+                        continue
                     sobj = types.SubCategory(sid, name, stype, regional_games[j_game_id])
                     regional_games[j_game_id].add_subcategory(sobj)
                     self.__subcategories.append(sobj)
                     self.__sorted_subcategories[stype][sid] = sobj
 
             for gid in regional_games:
+                if gid in self.__sorted_categories:
+                    continue
                 self.__categories.append(regional_games[gid])
                 self.__sorted_categories[gid] = regional_games[gid]
 

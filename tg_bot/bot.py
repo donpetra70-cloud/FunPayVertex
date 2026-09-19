@@ -592,8 +592,16 @@ class TGBot:
 
     def restart_vertex(self, m: Message):
         """
-        Перезапускает вертекс.
+        Перезапускает вертекс. Демпер — отдельный процесс: ему кладём в meta метку времени,
+        он сам перезапустится на ближайшей проверке (см. restart_if_requested в dumper.py).
         """
+        db = getattr(self.vertex, "db", None)
+        if db:
+            try:
+                db.set_meta("dumper_restart_requested", str(time.time()))
+            except Exception:
+                logger.warning("Не удалось запросить перезапуск демпера через БД.")
+                logger.debug("TRACEBACK", exc_info=True)
         self.bot.send_message(m.chat.id, _("restarting"))
         vertex_tools.restart_program()
 
