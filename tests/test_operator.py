@@ -419,6 +419,28 @@ def test_filters():
                                        author_id=BUYER_ID, by_bot=False, badge=None)))
     check("картинка без текста не ломает обработку", db.op_get("ORD1")["state"] == "await_email")
 
+    # лот создан только что: в реестре его ещё нет, заказ опознаётся после обновления реестра
+    db = fresh_db("vtx_op_newlot.db")
+    db.upsert_lots([(5002, 1, 0, "Обычный лот с ключами")])
+    db.set_shop_restock(LOT, position_id=POS, operator=1)
+    v = V(db, Shop({POS: OP_POS}))
+    fp_title = "💎 30 ГЕМОВ 💎🎮 Начисление при входе 🔐 Через Supercell ID 🌍 (179RUB, 1.99$, 1190 KZT)"
+    v.updates = 0
+
+    def update_lots():
+        v.updates += 1
+        v.tg_profile = NS(get_lots=lambda: [NS(id=LOT, title=fp_title, subcategory=None),
+                                            NS(id=5002, title="Обычный лот с ключами", subcategory=None)])
+        return True
+    v.update_lots_and_categories = update_lots
+    op._registry_retry_ts = 0.0
+    new_order(v, description=fp_title + ", 30 гемов, С заходом в игру (Supercell ID)")
+    check("лота нет в реестре -> лоты перечитаны с FunPay, заказ опознан как операторский",
+          v.updates == 1 and db.op_get("ORD1") is not None and v.said("пришлите почту") == 1)
+    new_order(v, "ORDZ", description="Совсем неизвестный товар")
+    check("неопознанные заказы подряд не дёргают FunPay чаще раза в минуту",
+          v.updates == 1 and db.op_get("ORDZ") is None)
+
     # неоднозначный лот
     db = fresh_db("vtx_op_ambig.db")
     db.upsert_lots([(LOT, 1, 0, "Донат гемы"), (5003, 1, 0, "Донат гемы")])

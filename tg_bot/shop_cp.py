@@ -72,6 +72,11 @@ def bind_position(v, lot_id, position_id_raw) -> tuple[bool, str]:
     if is_operator(pos):
         # Операторская позиция: ключей нет, покупка делается после оплаты на данные покупателя.
         v.db.set_shop_restock(lot_id, position_id=pid, recipe="", operator=1, restock_enabled=0)
+        try:   # лот мог быть создан только что: без записи в реестре заказ на него не опознать
+            from Utils import orders as orders_mod
+            orders_mod.refresh_lot_registry(v)
+        except Exception:
+            pass
         return True, (f"✅ Лот привязан к <b>операторской</b> позиции <code>{pid}</code>:\n"
                       f"<b>{pos.get('name')}</b> · закупка <b>{pos.get('price')}</b>\n"
                       "После оплаты бот сам попросит у покупателя почту аккаунта, купит позицию в "

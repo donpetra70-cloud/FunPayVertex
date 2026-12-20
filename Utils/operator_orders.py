@@ -271,15 +271,46 @@ def _operator_row(v, lot_id):
     return row
 
 
+_REGISTRY_RETRY_EVERY = 60     # сек: не чаще перечитывать лоты с FunPay ради неопознанного заказа
+_registry_retry_ts = 0.0
+
+
+def _resolve_lot(v, description) -> dict:
+    """Лот заказа по описанию. Реестр лотов обновляется раз в 10 минут, поэтому заказ на только что
+    созданный (или переименованный) лот может не найтись: тогда, если операторские лоты вообще есть,
+    один раз перечитываем лоты с FunPay и пробуем снова."""
+    global _registry_retry_ts
+    from Utils import orders as orders_mod
+    match = orders_mod.resolve_order_lot(v, description)
+    if match.get("lot_id") is not None or match.get("ambiguous"):
+        return match
+    if not any(r["operator"] for r in v.db.list_shop_mapped()):
+        return match
+    if time.time() - _registry_retry_ts < _REGISTRY_RETRY_EVERY:
+        return match
+    _registry_retry_ts = time.time()
+    try:
+        update = getattr(v, "update_lots_and_categories", None)
+        if update is not None:
+            update()
+        orders_mod.refresh_lot_registry(v)
+    except Exception:
+        logger.debug("TRACEBACK", exc_info=True)
+        return match
+    match = orders_mod.resolve_order_lot(v, description)
+    if match.get("lot_id") is not None:
+        logger.info(f"Оператор: лот {match['lot_id']} найден после обновления реестра лотов")
+    return match
+
+
 def on_new_order(v, e, *args) -> None:
     """NEW_ORDER: если заказ — на операторский лот, заводим его и просим у покупателя почту."""
     db = getattr(v, "db", None)
     if db is None or getattr(v, "shop", None) is None:
         return
     try:
-        from Utils import orders as orders_mod
         order = e.order
-        match = orders_mod.resolve_order_lot(v, order.description)
+        match = _resolve_lot(v, order.description)
         if match.get("ambiguous"):
             if any(_operator_row(v, i) is not None for i in match.get("tied_ids") or []):
                 _tg(v, f"⚠️ Заказ <code>#{_esc(order.id)}</code> ({_esc(order.buyer_username)}): не смог "
