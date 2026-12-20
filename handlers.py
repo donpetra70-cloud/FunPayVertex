@@ -653,6 +653,15 @@ def update_lot_state(vertex: Vertex, lot: types.LotShortcut, task: int) -> bool:
     return False
 
 
+def _is_auto_off(vertex: Vertex, lot_id) -> bool:
+    try:
+        row = vertex.db.get_shop_restock(lot_id) if getattr(vertex, "db", None) else None
+        return bool(row and row["auto_off"])
+    except Exception:
+        logger.debug("TRACEBACK", exc_info=True)
+        return False
+
+
 def update_lots_states(vertex: Vertex, event: NewOrderEvent):
     if not any([vertex.autorestore_enabled, vertex.autodisable_enabled]):
         return
@@ -669,6 +678,11 @@ def update_lots_states(vertex: Vertex, event: NewOrderEvent):
         # 1 - восстановить
         current_task = 0
         config_obj = get_lot_config_by_name(vertex, lot.description)
+
+        # Лот выключен ботом, потому что его сейчас нельзя выполнить (операторская позиция DPGame
+        # недоступна / нет баланса): авто-восстановление его не трогает — включит operator_orders.
+        if lot.id not in lots and _is_auto_off(vertex, lot.id):
+            continue
 
         # Если лот уже деактивирован
         if lot.id not in lots:
@@ -886,6 +900,30 @@ def start_shop_sync_handler(v: Vertex, *args):
     start_shop_sync(v)
 
 
+def operator_new_order_handler(v: Vertex, e: NewOrderEvent, *args):
+    """Операторские лоты DPGame: заказ на такой лот -> просим у покупателя почту аккаунта."""
+    from Utils import operator_orders
+    operator_orders.on_new_order(v, e)
+
+
+def operator_new_message_handler(v: Vertex, e: NewMessageEvent, *args):
+    """Операторские лоты DPGame: почта / «да» / код входа от покупателя."""
+    from Utils import operator_orders
+    operator_orders.on_new_message(v, e)
+
+
+def operator_order_status_handler(v: Vertex, e: OrderStatusChangedEvent, *args):
+    """Операторские лоты DPGame: возврат на FunPay."""
+    from Utils import operator_orders
+    operator_orders.on_order_status_changed(v, e)
+
+
+def start_operator_orders_handler(v: Vertex, *args):
+    """Запускает опрос операторских заказов DPGame. No-op, если [Shop] выключен."""
+    from Utils import operator_orders
+    operator_orders.start(v)
+
+
 BIND_TO_INIT_MESSAGE = [save_init_chats_handler]
 
 BIND_TO_LAST_CHAT_MESSAGE_CHANGED = [old_log_msg_handler,
@@ -905,7 +943,8 @@ BIND_TO_NEW_MESSAGE = [log_msg_handler,
                        send_new_msg_notification_handler,
                        send_command_notification_handler,
                        test_auto_delivery_handler,
-                       utils.message_hook]
+                       utils.message_hook,
+                       operator_new_message_handler]
 
 BIND_TO_POST_LOTS_RAISE = [send_categories_raised_notification_handler]
 
@@ -913,10 +952,13 @@ BIND_TO_ORDERS_LIST_CHANGED = [update_current_lots_handler]
 
 BIND_TO_NEW_ORDER = [log_new_order_handler, setup_event_attributes_handler,
                      send_new_order_notification_handler, deliver_product_handler,
-                     update_lots_state_handler, check_products_amount_handler, write_order_to_sheet]
+                     update_lots_state_handler, check_products_amount_handler, write_order_to_sheet,
+                     operator_new_order_handler]
 
-BIND_TO_ORDER_STATUS_CHANGED = [send_thank_u_message_handler, send_order_confirmed_notification_handler, update_order_sheet_row]
+BIND_TO_ORDER_STATUS_CHANGED = [send_thank_u_message_handler, send_order_confirmed_notification_handler, update_order_sheet_row,
+                                operator_order_status_handler]
 
 BIND_TO_POST_DELIVERY = [send_delivery_notification_handler]
 
-BIND_TO_POST_START = [send_bot_started_notification_handler, init_sheet, start_order_tracking, start_health_monitor, start_shop_sync_handler]
+BIND_TO_POST_START = [send_bot_started_notification_handler, init_sheet, start_order_tracking, start_health_monitor, start_shop_sync_handler,
+                      start_operator_orders_handler]

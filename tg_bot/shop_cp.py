@@ -51,6 +51,11 @@ def parse_int(s, minv=None):
     return n
 
 
+def is_operator(pos) -> bool:
+    """Позиция магазина выполняется оператором (донат в игру), а не выдаёт ключи."""
+    return str((pos or {}).get("fulfillment_type") or "").lower() == "operator"
+
+
 def bind_position(v, lot_id, position_id_raw) -> tuple[bool, str]:
     """Проверяет position_id через магазин (защита от опечатки -> покупки чужого товара) и сохраняет
     привязку. Требует включённого магазина. -> (ok, текст для пользователя, HTML)."""
@@ -64,7 +69,15 @@ def bind_position(v, lot_id, position_id_raw) -> tuple[bool, str]:
         pos = shop.get_position(pid)
     except Exception as e:
         return False, f"❌ Позиция {pid} не найдена в магазине: {e}"
-    v.db.set_shop_restock(lot_id, position_id=pid, recipe="")   # обычный лот: состав сбрасывается
+    if is_operator(pos):
+        # Операторская позиция: ключей нет, покупка делается после оплаты на данные покупателя.
+        v.db.set_shop_restock(lot_id, position_id=pid, recipe="", operator=1, restock_enabled=0)
+        return True, (f"✅ Лот привязан к <b>операторской</b> позиции <code>{pid}</code>:\n"
+                      f"<b>{pos.get('name')}</b> · закупка <b>{pos.get('price')}</b>\n"
+                      "После оплаты бот сам попросит у покупателя почту аккаунта, купит позицию в "
+                      "DPGame и передаст оператору код из письма. Авто-выдачу FunPay на этом лоте "
+                      "держите выключенной.")
+    v.db.set_shop_restock(lot_id, position_id=pid, recipe="", operator=0)   # обычный лот: состав сбрасывается
     return True, (f"✅ Лот привязан к позиции <code>{pid}</code>:\n"
                   f"<b>{pos.get('name')}</b> · закупка <b>{pos.get('price')}</b> · "
                   f"в наличии <b>{pos.get('products_available')}</b>")
@@ -108,6 +121,11 @@ def set_recipe(v, lot_id, raw) -> tuple[bool, str]:
             pos = shop.get_position(pid)
         except Exception as e:
             return False, f"❌ Позиция {pid} не найдена в магазине: {e}"
+        if is_operator(pos):
+            if len(recipe) > 1 or qty > 1:
+                return False, (f"❌ Позиция {pid} — операторская (выполняется человеком, ключей нет). "
+                               "В комбо-лот её добавить нельзя: привяжите её к отдельному лоту по ID.")
+            return bind_position(v, lot_id, pid)
         try:
             total += float(pos.get("price")) * qty
         except (TypeError, ValueError):
@@ -115,7 +133,7 @@ def set_recipe(v, lot_id, raw) -> tuple[bool, str]:
         rows.append(f"• <code>{pid}</code> × {qty} — <b>{pos.get('name')}</b> · закупка "
                     f"<b>{pos.get('price')}</b> · в наличии <b>{pos.get('products_available')}</b>")
     keys = sum(q for _, q in recipe)
-    v.db.set_shop_restock(lot_id, position_id=recipe[0][0],
+    v.db.set_shop_restock(lot_id, position_id=recipe[0][0], operator=0,
                           recipe=format_recipe(recipe) if keys > 1 else "")
     if keys == 1:
         return True, "✅ Обычный лот (1 ключ в продаже):\n" + rows[0]
@@ -131,6 +149,9 @@ def can_enable_restock(row) -> tuple[bool, str]:
     (len(секретов) >= 0 всегда истинно), поэтому включаем только настроенный лот."""
     if not row or row["position_id"] is None:
         return False, "Сначала привяжите позицию магазина."
+    if row["operator"]:
+        return False, ("Позиция операторская — ключей у неё нет, докупать нечего. Такие заказы бот "
+                       "выполняет после оплаты сам.")
     if (row["min_stock"] or 0) < 1:
         return False, "Задайте «Порог остатка» ≥ 1 — с порогом 0 ресток никогда не сработает."
     if (row["buy_restock"] or 0) < 1:
@@ -147,6 +168,7 @@ def format_shop_panel_text(v, lot_id) -> str:
     recipe = lot_recipe(row)
     combo = sum(q for _, q in recipe) > 1
     shop = getattr(v, "shop", None)
+    operator = bool(row and row["operator"])
 
     lines = [f"🛒 <b>Магазин / Ресток — лот <code>{lot_id}</code></b>", ""]
     if pid is None:
@@ -184,6 +206,19 @@ def format_shop_panel_text(v, lot_id) -> str:
     if held:
         lines.append("⏳ Куплено и ждёт остальные ключи состава: "
                      + ", ".join(f"позиция {p} — {n} шт." for p, n in sorted(held.items())))
+    if operator:
+        lines += [
+            "",
+            "👤 <b>Операторская позиция</b> — выполняется человеком в DPGame, ключей нет.",
+            "После оплаты бот просит у покупателя почту аккаунта, покупает позицию и передаёт "
+            "оператору код из письма. Ресток для такого лота не используется.",
+        ]
+        if row["auto_off"]:
+            lines.append("🔴 Сейчас лот выключен ботом: позицию нельзя выполнить (недоступна в DPGame "
+                         "или не хватает баланса). Включу сам, когда причина уйдёт.")
+        if shop is None:
+            lines += ["", "⚠️ Магазин выключен ([Shop].enabled=0) — операторские заказы не выполняются."]
+        return "\n".join(lines)
     lines += [
         "",
         f"Авто-ресток: <b>{'✅ вкл' if restock_on else '❌ выкл'}</b>",
@@ -208,7 +243,9 @@ def shop_panel_kb(v, lot_id) -> K:
     kb.row(B("🔗 Привязать по ID", callback_data=f"{_BIND}:{lot_id}"),
            B("🔎 Поиск по названию", callback_data=f"{_SEARCH}:{lot_id}"))
     kb.add(B("🧩 Состав (комбо-лот)", callback_data=f"{_RECIPE}:{lot_id}"))
-    if bound:
+    if bound and row["operator"]:
+        kb.add(B("🗑 Отвязать", callback_data=f"{_UNBIND}:{lot_id}"))
+    elif bound:
         kb.add(B(f"♻️ Авто-ресток: {'✅ вкл' if restock_on else '❌ выкл'}", callback_data=f"{_TOGGLE}:{lot_id}"))
         kb.row(B("✏️ Порог остатка", callback_data=f"{_EMIN}:{lot_id}"),
                B("✏️ Докупать", callback_data=f"{_EBUY}:{lot_id}"))
@@ -254,7 +291,7 @@ def init_shop_cp(vtx: "Vertex", *args):
 
     def unbind(c: CallbackQuery):
         lot_id = c.data.split(":")[1]
-        vtx.db.set_shop_restock(lot_id, position_id="", recipe="", restock_enabled=0)   # "" -> NULL
+        vtx.db.set_shop_restock(lot_id, position_id="", recipe="", restock_enabled=0, operator=0, auto_off=0)   # "" -> NULL
         _render(c.message.chat.id, c.message.id, lot_id)
         bot.answer_callback_query(c.id, "Отвязано")
 

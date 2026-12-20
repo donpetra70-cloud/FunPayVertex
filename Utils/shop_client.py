@@ -122,6 +122,25 @@ class ShopClient:
             purchase["order_id"] = str(data["order_id"])
         return purchase
 
+    def purchase_operator(self, position_id: int, fields: dict[str, str]) -> dict[str, Any]:
+        """КУПИТЬ операторскую позицию (fulfillment_type=operator: донат в игру выполняет человек).
+        ТРАТИТ баланс. Всегда 1 штука; fields — данные покупателя по ключам required_fields позиции
+        (напр. {"account_email": "..."}). Ключей в ответе нет: возвращается ВЕСЬ ответ — order_id и
+        блок fulfillment (status: queued | in_progress | awaiting_code | ...). Дальше заказ ведётся
+        через get_order / submit_code. Как и purchase(), сетевые сбои НЕ ретраятся: повтор после
+        потерянного ответа списал бы деньги дважды."""
+        return self._request("POST", "/api/store/positions/purchase",
+                             json_body={"position_id": int(position_id), "quantity": 1,
+                                        "fields": dict(fields)},
+                             retry=False)
+
+    def submit_code(self, order_id: str, code: str) -> dict[str, Any]:
+        """Передаёт оператору одноразовый код входа (разрешено, только пока заказ в awaiting_code;
+        иначе ShopAPIError 400). Возвращает обновлённый блок fulfillment."""
+        data = self._request("POST", f"/api/orders/{requests.utils.quote(str(order_id), safe='')}/code",
+                             json_body={"code": str(code)})
+        return data.get("fulfillment", {}) or {}
+
     def get_order(self, order_id: str) -> dict[str, Any]:
         """Заказ магазина (покупки «под заказ»): status (processing -> completed / failed) и
         items[].products — коды, которые появляются, когда поставщик их выдал. При failed магазин

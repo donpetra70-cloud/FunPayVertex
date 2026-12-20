@@ -97,14 +97,26 @@ def format_recipe(recipe, pretty: bool = False) -> str:
 
 # ---- Фаза 3: настройки авто-рестока магазина (таблица shop_restock) ----
 _SHOP_RESTOCK_COLS = ("position_id", "restock_enabled", "min_stock", "buy_restock", "units_per_sale",
-                      "recipe")
+                      "recipe", "operator", "auto_off")
+
+# ---- Операторские заказы (таблица operator_orders): состояния ----
+# await_email   — заказ FunPay оплачен, ждём от покупателя почту аккаунта;
+# await_confirm — почта распознана, ждём «да»;
+# buying        — подтверждено, покупка в DPGame ещё не сделана (ждёт баланс/доступность);
+# purchasing    — POST покупки отправлен, ответ ещё не записан (после сбоя = исход неизвестен);
+# in_work       — заказ DPGame создан, оператор выполняет (в т.ч. ждёт код входа);
+# done / manager / closed — конец: выполнен / передан менеджеру / возврат на FunPay до покупки.
+OP_ACTIVE_STATES = ("await_email", "await_confirm", "buying", "purchasing", "in_work")
+_OP_COLS = ("lot_id", "position_id", "chat_id", "buyer", "amount", "done_units", "state", "email",
+            "dp_order_id", "dp_status", "code_req", "code_asked_ts", "reminders", "last_buyer_ts",
+            "hint_pending", "state_ts", "unit_cost", "note")
 
 
 def _coerce_shop_field(key: str, value):
     """Приводит значение поля shop_restock к типу БД (все — целые; пусто/None -> NULL)."""
     if value is None or value == "":
         return None
-    if key == "restock_enabled":
+    if key in ("restock_enabled", "operator", "auto_off"):
         return _to_db_bool(value)
     if key == "recipe":
         return str(value)
@@ -214,8 +226,37 @@ class Database:
                     buy_restock     INTEGER DEFAULT 0,
                     units_per_sale  INTEGER DEFAULT 1,
                     recipe          TEXT,                -- состав комбо-лота «69x1+68x2»; NULL — обычный лот
+                    operator        INTEGER DEFAULT 0,   -- 1: позиция выполняется оператором DPGame (без ключей)
+                    auto_off        INTEGER DEFAULT 0,   -- 1: лот выключен БОТОМ (нет баланса/позиция недоступна)
                     updated_at      TEXT
                 );
+
+                -- Операторские заказы: покупка в DPGame делается ПОСЛЕ оплаты на FunPay, на почту
+                -- конкретного покупателя. Строка = один заказ FunPay (amount штук — по очереди).
+                CREATE TABLE IF NOT EXISTS operator_orders (
+                    fp_order_id   TEXT PRIMARY KEY,
+                    lot_id        INTEGER,
+                    position_id   INTEGER,
+                    chat_id       TEXT,
+                    buyer         TEXT,
+                    amount        INTEGER DEFAULT 1,
+                    done_units    INTEGER DEFAULT 0,
+                    state         TEXT,
+                    email         TEXT,
+                    dp_order_id   TEXT,              -- текущий заказ DPGame
+                    dp_status     TEXT,              -- его fulfillment_status на последнем опросе
+                    code_req      TEXT,              -- метка запроса кода, на который уже просили покупателя
+                    code_asked_ts INTEGER,
+                    reminders     INTEGER DEFAULT 0, -- сколько напоминаний отправлено в текущей фазе
+                    last_buyer_ts INTEGER,           -- когда покупатель писал в последний раз (для паузы)
+                    hint_pending  INTEGER DEFAULT 0, -- 1: почта не найдена, 2: похоже на почту с ошибкой
+                    state_ts      INTEGER,           -- когда вошли в текущее состояние
+                    unit_cost     REAL,              -- закупка последней штуки
+                    note          TEXT,              -- причина передачи менеджеру
+                    created_ts    INTEGER,
+                    updated_at    TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_operator_orders_state ON operator_orders(state);
 
                 -- Фаза 3: буфер купленных ключей («оплаченные ключи не теряются»). Купили -> сюда
                 -- (delivered=0) -> записали в secrets FunPay -> delivered=1. При сбое/рестарте досылаем.
@@ -282,6 +323,9 @@ class Database:
             rcols = {r["name"] for r in conn.execute("PRAGMA table_info(shop_restock);")}
             if rcols and "recipe" not in rcols:
                 conn.execute("ALTER TABLE shop_restock ADD COLUMN recipe TEXT;")
+            if rcols and "operator" not in rcols:
+                conn.execute("ALTER TABLE shop_restock ADD COLUMN operator INTEGER DEFAULT 0;")
+                conn.execute("ALTER TABLE shop_restock ADD COLUMN auto_off INTEGER DEFAULT 0;")
             # shop_keys.unit_cost (закупочная цена ключа) появилась позже — мягкая миграция.
             # У старых ключей закупка останется NULL: авто-снижение цены они блокируют (безопасно).
             kcols = {r["name"] for r in conn.execute("PRAGMA table_info(shop_keys);")}
@@ -586,7 +630,8 @@ class Database:
 
     def set_shop_restock(self, lot_id, **fields) -> None:
         """Создаёт/обновляет строку рестока лота. Принимает подмножество _SHOP_RESTOCK_COLS
-        (position_id / restock_enabled / min_stock / buy_restock / units_per_sale / recipe)."""
+        (position_id / restock_enabled / min_stock / buy_restock / units_per_sale / recipe /
+        operator / auto_off)."""
         updates = {k: fields[k] for k in _SHOP_RESTOCK_COLS if k in fields}
         with self._write_lock, self._connect() as conn:
             conn.execute("INSERT OR IGNORE INTO shop_restock(lot_id, updated_at) VALUES (?, ?);",
@@ -600,6 +645,54 @@ class Database:
         with self._write_lock, self._connect() as conn:
             cur = conn.execute("DELETE FROM shop_restock WHERE lot_id = ?;", (int(lot_id),))
             return cur.rowcount > 0
+
+    def is_lot_active(self, lot_id) -> bool | None:
+        """Активен ли лот по реестру лотов (обновляется фоном); None — лота в реестре нет."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT active FROM lots WHERE lot_id = ?;", (int(lot_id),)).fetchone()
+            return None if row is None else bool(row["active"])
+
+    # ------------------------------------------- операторские заказы (operator_orders)
+    def op_create(self, fp_order_id, lot_id, position_id, chat_id, buyer, amount=1) -> bool:
+        """Заводит операторский заказ в состоянии await_email. False — уже был (идемпотентно)."""
+        now = int(time.time())
+        with self._write_lock, self._connect() as conn:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO operator_orders(fp_order_id, lot_id, position_id, chat_id, buyer, "
+                "amount, done_units, state, reminders, hint_pending, state_ts, created_ts, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, 0, 'await_email', 0, 0, ?, ?, ?);",
+                (str(fp_order_id), int(lot_id), int(position_id), str(chat_id), str(buyer or ""),
+                 max(1, int(amount or 1)), now, now, _now()))
+            return cur.rowcount > 0
+
+    def op_get(self, fp_order_id) -> sqlite3.Row | None:
+        with self._connect() as conn:
+            return conn.execute("SELECT * FROM operator_orders WHERE fp_order_id = ?;",
+                                (str(fp_order_id),)).fetchone()
+
+    def op_update(self, fp_order_id, **fields) -> None:
+        """Обновляет поля операторского заказа (подмножество _OP_COLS; None пишется как NULL)."""
+        updates = {k: fields[k] for k in _OP_COLS if k in fields}
+        if not updates:
+            return
+        sets = ", ".join(f"{k} = ?" for k in updates) + ", updated_at = ?"
+        with self._write_lock, self._connect() as conn:
+            conn.execute(f"UPDATE operator_orders SET {sets} WHERE fp_order_id = ?;",
+                         list(updates.values()) + [_now(), str(fp_order_id)])
+
+    def op_list_active(self) -> list[sqlite3.Row]:
+        marks = ",".join("?" * len(OP_ACTIVE_STATES))
+        with self._connect() as conn:
+            return conn.execute(f"SELECT * FROM operator_orders WHERE state IN ({marks}) "
+                                "ORDER BY created_ts, fp_order_id;", OP_ACTIVE_STATES).fetchall()
+
+    def op_active_by_chat(self, chat_id) -> sqlite3.Row | None:
+        """Самый старый незавершённый операторский заказ в этом чате (сообщения покупателя — ему)."""
+        marks = ",".join("?" * len(OP_ACTIVE_STATES))
+        with self._connect() as conn:
+            return conn.execute(
+                f"SELECT * FROM operator_orders WHERE chat_id = ? AND state IN ({marks}) "
+                "ORDER BY created_ts, fp_order_id LIMIT 1;", (str(chat_id),) + OP_ACTIVE_STATES).fetchone()
 
     # ---------------------------------------- Фаза 3: shop_keys (буфер ключей)
     def add_shop_keys(self, lot_id, position_id, purchase_id, codes: Iterable[str],

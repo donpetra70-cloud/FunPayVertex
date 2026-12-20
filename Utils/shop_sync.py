@@ -81,6 +81,11 @@ def shop_sync_loop(v) -> None:
             restock_lots(v)         # Часть A: авто-ресток (ТРАТИТ деньги + пишет в FunPay)
         except Exception:
             logger.debug("TRACEBACK", exc_info=True)
+        try:
+            from Utils import operator_orders
+            operator_orders.sync_operator_lots(v)   # выключить/включить операторские лоты по доступности
+        except Exception:
+            logger.debug("TRACEBACK", exc_info=True)
         # Heartbeat: мониторинг здоровья (Utils/health.py) алертит, если синк молчит.
         try:
             v.db.set_meta("shop_sync_heartbeat_ts", str(int(time.time())))
@@ -201,7 +206,12 @@ def sync_prices(v) -> int:
         lot_id = row["lot_id"]
         position_id = row["position_id"]
         try:
-            if _sync_one(v, lot_id, _recipe(row)):
+            recipe = _recipe(row)
+            if not _is_combo(recipe):
+                # Тип позиции (ключи / оператор) мог смениться в магазине — держим флаг актуальным.
+                from Utils import operator_orders
+                operator_orders.refresh_operator_flag(v, row, _position(v, position_id))
+            if _sync_one(v, lot_id, recipe):
                 updated += 1
         except ShopAPIError as e:
             logger.warning(f"Shop: позиция {position_id} (лот {lot_id}) не прочитана: {e}")
@@ -787,6 +797,10 @@ def _restock_one(v, row) -> tuple[bool, int]:
     lot_id = row["lot_id"]
     min_stock = row["min_stock"] or 0
     buy_restock = row["buy_restock"] or 0
+    if row["operator"]:
+        # Операторская позиция ключей не выдаёт — её покупают после оплаты (Utils/operator_orders).
+        logger.debug(f"Ресток: лот {lot_id} привязан к операторской позиции — пропуск")
+        return False, False
 
     # Тумблер включён, но параметры не заданы (порог 0 => len(секретов) >= 0 всегда истинно, лот
     # молча никогда не пополнялся бы). Панель такие больше не включает; это страховка для старых строк.
