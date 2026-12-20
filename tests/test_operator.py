@@ -311,7 +311,7 @@ def test_happy_path():
     check("после выполнения бот молчит и ничего не покупает",
           len(v.out) == n_out and len(shop.purchases) == n_buy and op.tick(v) == 0)
 
-    # скриншоты ссылками, если скачать не удалось
+    # скачать скриншот не удалось: ссылку покупателю НЕ шлём (FunPay блокирует за сторонние ссылки)
     db, shop, v = setup("vtx_op_happy2.db")
     to_in_work(v)
     shop.set("DP-1", "completed", proofs=["https://shop.test/p/1.png"])
@@ -320,8 +320,29 @@ def test_happy_path():
         raise OSError("no network")
     op.requests.get = boom
     op.tick(v)
-    check("скачать скриншот не вышло -> ссылка текстом, заказ всё равно выполнен",
-          v.said("https://shop.test/p/1.png") == 1 and db.op_get("ORD1")["state"] == "done")
+    check("скачать скриншот не вышло -> ссылка покупателю НЕ уходит, заказ всё равно выполнен",
+          v.said("shop.test") == 0 and v.said("http") == 0 and db.op_get("ORD1")["state"] == "done"
+          and v.said("подтвердите выполнение") == 1)
+    check("ссылка на скриншот ушла владельцу в Telegram",
+          sum("https://shop.test/p/1.png" in t and "вручную" in t for _, t in v.telegram.sent) == 1)
+
+    db, shop, v = setup("vtx_op_happy3.db")
+    to_in_work(v)
+    shop.set("DP-1", "completed", proofs=["https://shop.test/p/1.png", "https://shop.test/p/2.png"])
+    op.requests.get = lambda url, **kw: Resp(b"PNG")
+    real_upload, calls = v.account.upload_image, []
+
+    def flaky(image):
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("FunPay upload failed")
+        return real_upload(image)
+    v.account.upload_image = flaky
+    op.tick(v)
+    check("один скриншот загрузился, второй нет -> покупателю одна картинка и ни одной ссылки",
+          v.said("$photo=") == 1 and v.said("http") == 0)
+    check("владельцу — ссылка только на незагруженный скриншот",
+          any("p/2.png" in t and "p/1.png" not in t for _, t in v.telegram.sent))
 
 
 def test_email_dialog():

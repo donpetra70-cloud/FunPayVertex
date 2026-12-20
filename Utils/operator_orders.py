@@ -56,7 +56,7 @@ _DEFAULTS = {
         "quietBeforeHint": "60",       # сек тишины покупателя перед ответом «не вижу почту»
         "priceGuardPct": "3",          # не покупать, если цена DPGame выше себестоимости лота больше чем на N %
         "balanceReserve": "0",         # считать, что денег нет, если баланс DPGame после покупки ниже этого
-        "sendProofImages": "1",        # 1 — скриншоты картинками в чат FunPay, 0 — ссылками
+        "sendProofImages": "1",        # 1 — скриншоты картинками в чат FunPay, 0 — покупателю не слать (ссылки придут только вам в Telegram)
     },
     "Texts": {
         "ask_email": "Спасибо за покупку! Чтобы выполнить заказ, пришлите почту, к которой привязан "
@@ -606,8 +606,9 @@ def _complete(v, row, ful: dict, now: int) -> None:
 
 
 def _send_proofs(v, row, urls: list[str]) -> None:
-    """Скриншоты-доказательства покупателю: картинками (скачать -> загрузить на FunPay), а если не
-    вышло или выключено — ссылками одним сообщением."""
+    """Скриншоты-доказательства покупателю — только картинками (скачать -> загрузить на FunPay).
+    Ссылки на сторонний ресурс в чат FunPay НЕ отправляются (риск блокировки): если картинкой не
+    вышло или отправка выключена, ссылки уходят владельцу в Telegram."""
     if not urls:
         return
     base = getattr(v.shop, "base_url", "") or ""
@@ -627,14 +628,15 @@ def _send_proofs(v, row, urls: list[str]) -> None:
                     raise RuntimeError("сообщение с картинкой не отправлено")
             except Exception as e:
                 logger.warning(f"Оператор: заказ #{row['fp_order_id']} — скриншот картинкой не отправлен "
-                               f"({type(e).__name__}), отправлю ссылкой")
+                               f"({type(e).__name__}), ссылка уйдёт владельцу")
                 logger.debug("TRACEBACK", exc_info=True)
                 failed.append(url)
     if failed:
-        try:
-            v.send_message(row["chat_id"], "Скриншоты выполнения:\n" + "\n".join(failed), row["buyer"])
-        except Exception:
-            logger.debug("TRACEBACK", exc_info=True)
+        why = ("не удалось отправить покупателю картинкой" if _num("sendProofImages") >= 1
+               else "отправка покупателю выключена")
+        _tg(v, f"🖼 Заказ {_order_ref(row)}: скриншоты выполнения — {why}. Ссылки в чат FunPay бот "
+               f"не шлёт, при необходимости отправьте картинки вручную:\n"
+               + "\n".join(_esc(u) for u in failed))
 
 
 def _tick_row(v, row, now: int) -> None:
