@@ -13,6 +13,7 @@ import string
 import json
 import time
 import re
+import threading
 
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -28,6 +29,50 @@ logger = logging.getLogger("FunPayAPI.account")
 # чтобы «сегодня/вчера» и время не зависели от часов сервера (напр. сервер в Германии).
 FUNPAY_TZ = timezone(timedelta(hours=3))
 PRIVATE_CHAT_ID_RE = re.compile(r"users-\d+-\d+$")
+
+
+class _RequestStats:
+    """Диагностика лимита запросов FunPay: кто (какой поток) и куда ходит. Раз в STATS_EVERY секунд
+    пишет в лог сводку — сколько было запросов, сколько из них получили 429, и топ источников.
+    Только счётчики в памяти; на сами запросы не влияет."""
+    STATS_EVERY = 300
+    TOP = 8
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.started = time.time()
+        self.requests: dict[str, int] = {}
+        self.limited: dict[str, int] = {}
+
+    @staticmethod
+    def source(method: str, link: str) -> str:
+        path = link.split("://", 1)[-1].split("/", 1)[-1].split("?", 1)[0]
+        path = re.sub(r"\d+", "N", path) or "/"
+        thread = re.sub(r"^Thread-\d+ ?", "", threading.current_thread().name).strip("()") or "?"
+        return f"{method.upper()} {path} [{thread}]"
+
+    def hit(self, source: str, limited: bool) -> None:
+        with self.lock:
+            bucket = self.limited if limited else self.requests
+            bucket[source] = bucket.get(source, 0) + 1
+            if time.time() - self.started < self.STATS_EVERY:
+                return
+            period, reqs, lim = time.time() - self.started, self.requests, self.limited
+            self.started, self.requests, self.limited = time.time(), {}, {}
+        total, total_lim = sum(reqs.values()), sum(lim.values())
+        if not total_lim:
+            return   # лимит не срабатывал — лог не засоряем
+        top = sorted(reqs.items(), key=lambda kv: -kv[1])[:self.TOP]
+        top_lim = sorted(lim.items(), key=lambda kv: -kv[1])[:self.TOP]
+        logger.warning(
+            "FunPay: за %d мин запросов %d (%.1f/мин), из них отклонено по лимиту (429): %d.\n"
+            "  Больше всего запросов:\n%s\n  Чаще всего получали 429:\n%s",
+            round(period / 60), total + total_lim, (total + total_lim) / (period / 60), total_lim,
+            "\n".join(f"    {n:>5}  {src}" for src, n in top),
+            "\n".join(f"    {n:>5}  {src}" for src, n in top_lim))
+
+
+_STATS = _RequestStats()
 
 
 class Account:
@@ -155,6 +200,7 @@ class Account:
 
         max_429_retries = 5
         attempt_429 = 0
+        source = _STATS.source(request_method, link)
         while True:
             response = self.session.request(
                 method=request_method,
@@ -165,6 +211,7 @@ class Account:
                 proxies=self.proxy or {}
             )
             self.__update_cookies(response)
+            _STATS.hit(source, response.status_code == 429)
             # 429 = FunPay просит снизить частоту запросов. Ждём (по возможности — столько,
             # сколько указано в заголовке Retry-After), затем повторяем. Ограничено по числу
             # попыток, чтобы не зациклиться и не «долбить» ограничивший нас сервер.
@@ -175,8 +222,8 @@ class Account:
                                    max_429_retries)
                     raise exceptions.RequestFailedError(response)
                 wait = self.__retry_after_seconds(response, attempt_429)
-                logger.warning("FunPay 429 (лимит запросов): жду %d сек (попытка %d/%d).",
-                               wait, attempt_429, max_429_retries)
+                logger.warning("FunPay 429 (лимит запросов): жду %d сек (попытка %d/%d) — %s.",
+                               wait, attempt_429, max_429_retries, source)
                 time.sleep(wait)
                 continue
             break
