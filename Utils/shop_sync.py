@@ -24,6 +24,7 @@ import time
 from threading import Thread, Event
 
 from Utils.shop_client import ShopAPIError
+from Utils import lot_cache
 from Utils.db import BUNDLE_SEP, parse_recipe, format_recipe
 
 logger = logging.getLogger("FPV.shop")
@@ -268,19 +269,24 @@ def _sync_one(v, lot_id, recipe) -> bool:
     return changed
 
 
-def _enforce_autoprice(v, lot_id, shop_price: float, dump_row) -> bool:
+class _NeedFreshLot(Exception):
+    """Решение принято по снимку, а лот нужно менять — перечитать с FunPay и пересчитать."""
+
+
+def _enforce_autoprice(v, lot_id, shop_price: float, dump_row, _fresh: bool = False) -> bool:
     """Авто-цена cost-plus для лота ВНЕ демпера. ВВЕРХ — сразу (защита от продажи в минус),
     причём минималка считается от максимума из текущей закупки и САМОГО ДОРОГОГО непроданного
     ключа. ВНИЗ (закупка подешевела) — только когда среди ключей в продаже не осталось купленных
     дороже текущей закупки и закупка ВСЕХ строк известна: старый дорогой сток не должен уйти в
     минус (FunPay выдаёт строки сверху, дозапись — в конец, так что старые продаются первыми).
     Ключи с неизвестной закупкой (ручные/до обновления) блокируют снижение, повышению не мешают.
-    Стоит одного get_lot_fields на привязанный лот за проход (~8 мин). True — если цена изменена."""
+    Решение принимается по общему снимку лота (lot_cache); если цену надо менять — лот
+    перечитывается с FunPay и решение пересчитывается (_fresh=True). True — если цена изменена."""
     db, acc = v.db, v.account
     if not db.acquire_lot_lock(lot_id, "restock", ttl=60):   # тот же поток, что и ресток
         return False
     try:
-        lot = acc.get_lot_fields(int(lot_id))
+        lot = lot_cache.fresh(v, lot_id) if _fresh else lot_cache.get(v, lot_id)
         if lot is None or lot.active is False:
             return False   # неактивный не продаётся — цену выставит ресток при реактивации
         if not _fields_complete(lot):
@@ -296,6 +302,8 @@ def _enforce_autoprice(v, lot_id, shop_price: float, dump_row) -> bool:
         floor_cost = max(shop_price, max_cost) if max_cost is not None else shop_price
         floor = _min_lot_price(floor_cost, markup)
         if cur + 1e-9 < floor:
+            if lot_cache.is_cached(lot):
+                raise _NeedFreshLot()
             lot.price = floor
             acc.save_lot(lot)
             logger.info(f"$MAGENTAShop: лот {lot_id} поднят до безубытка {cur} -> {floor} "
@@ -317,6 +325,8 @@ def _enforce_autoprice(v, lot_id, shop_price: float, dump_row) -> bool:
                 logger.info(f"Shop: лот {lot_id} НЕ снижаю {cur} -> {target}: непроданные ключи "
                             f"куплены дороже текущей закупки ({max_cost} > {shop_price})")
                 return False
+            if lot_cache.is_cached(lot):
+                raise _NeedFreshLot()
             lot.price = target
             acc.save_lot(lot)
             logger.info(f"$MAGENTAShop: лот {lot_id} снижен вслед за закупкой {cur} -> {target} "
@@ -326,11 +336,14 @@ def _enforce_autoprice(v, lot_id, shop_price: float, dump_row) -> bool:
                           f"{markup or '0'}%) — дорогие ключи распроданы.")
             return True
         return False
+    except _NeedFreshLot:
+        pass
     except Exception:
         logger.debug("TRACEBACK", exc_info=True)
         return False
     finally:
         db.release_lot_lock(lot_id, "restock")
+    return _enforce_autoprice(v, lot_id, shop_price, dump_row, _fresh=True)
 
 
 # =========================== Часть A: авто-ресток ===========================
@@ -869,7 +882,12 @@ def _restock_one_locked(v, row, min_stock: int, buy_restock: int, recipe,
     db, shop, acc = v.db, v.shop, v.account
     lot_id = row["lot_id"]
 
-    lot_fields = acc.get_lot_fields(int(lot_id))
+    # Есть невыданные ключи в буфере -> их будем дописывать в лот, нужен свежий слепок. Иначе для
+    # решения «хватает ли ключей» достаточно общего снимка (его мог только что прочитать демпер).
+    if db.count_undelivered_keys(lot_id) > 0:
+        lot_fields = lot_cache.fresh(v, lot_id)
+    else:
+        lot_fields = lot_cache.get(v, lot_id)
     if lot_fields is None:
         logger.debug(f"Ресток: лот {lot_id} не найден на FunPay — пропуск")
         return False, 0
@@ -892,6 +910,15 @@ def _restock_one_locked(v, row, min_stock: int, buy_restock: int, recipe,
     current = _secrets_lines(lot_fields.fields.get("secrets", ""))
     if len(current) >= min_stock:
         return False, 0
+    if lot_cache.is_cached(lot_fields):
+        # По снимку ключей мало — прежде чем ТРАТИТЬ деньги, перепроверяем по свежему чтению
+        # (ключи могли добавить вручную на сайте, авто-выдачу — выключить).
+        lot_fields = lot_cache.fresh(v, lot_id)
+        if lot_fields is None or lot_fields.fields.get("auto_delivery", "") != "on":
+            return False, 0
+        current = _secrets_lines(lot_fields.fields.get("secrets", ""))
+        if len(current) >= min_stock:
+            return False, 0
 
     # Стока меньше докупки — берём сколько есть (раньше POST падал бы с insufficient_products и лот
     # не пополнялся вовсе, пока магазин не наберёт полную партию).

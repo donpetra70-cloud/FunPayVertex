@@ -901,6 +901,31 @@ def start_shop_sync_handler(v: Vertex, *args):
     start_shop_sync(v)
 
 
+def lot_cache_new_order_handler(v: Vertex, e: NewOrderEvent, *args):
+    """Продажа меняет лот (уходит ключ, лот может выключиться) -> сбрасываем его общий снимок,
+    чтобы ресток и демпер перечитали лот с FunPay. Лот не определён -> сбрасываем все снимки."""
+    try:
+        from Utils import lot_cache, orders as orders_mod
+        match = orders_mod.resolve_order_lot(v, e.order.description)
+        if match.get("lot_id") is None or match.get("ambiguous"):
+            lot_cache.drop(v)
+        else:
+            lot_cache.drop(v, match["lot_id"])
+    except Exception:
+        logger.debug("TRACEBACK", exc_info=True)
+
+
+def start_lot_cache_handler(v: Vertex, *args):
+    """Старт основного бота: пока он был выключен, события продаж не приходили — снимки лотов
+    могли устареть. Сбрасываем все и ставим хук «лот сохранён -> сброс снимка»."""
+    try:
+        from Utils import lot_cache
+        lot_cache.install(v)
+        lot_cache.drop(v)
+    except Exception:
+        logger.debug("TRACEBACK", exc_info=True)
+
+
 def operator_new_order_handler(v: Vertex, e: NewOrderEvent, *args):
     """Операторские лоты DPGame: заказ на такой лот -> просим у покупателя почту аккаунта."""
     from Utils import operator_orders
@@ -951,7 +976,7 @@ BIND_TO_POST_LOTS_RAISE = [send_categories_raised_notification_handler]
 
 BIND_TO_ORDERS_LIST_CHANGED = [update_current_lots_handler]
 
-BIND_TO_NEW_ORDER = [log_new_order_handler, setup_event_attributes_handler,
+BIND_TO_NEW_ORDER = [lot_cache_new_order_handler, log_new_order_handler, setup_event_attributes_handler,
                      send_new_order_notification_handler, deliver_product_handler,
                      update_lots_state_handler, check_products_amount_handler, write_order_to_sheet,
                      operator_new_order_handler]
@@ -961,5 +986,5 @@ BIND_TO_ORDER_STATUS_CHANGED = [send_thank_u_message_handler, send_order_confirm
 
 BIND_TO_POST_DELIVERY = [send_delivery_notification_handler]
 
-BIND_TO_POST_START = [send_bot_started_notification_handler, init_sheet, start_order_tracking, start_health_monitor, start_shop_sync_handler,
+BIND_TO_POST_START = [start_lot_cache_handler, send_bot_started_notification_handler, init_sheet, start_order_tracking, start_health_monitor, start_shop_sync_handler,
                       start_operator_orders_handler]

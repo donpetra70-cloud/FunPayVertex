@@ -21,6 +21,7 @@ from vertex import Vertex
 from Utils.db import Database
 import Utils.exceptions as excs
 from Utils import vertex_tools
+from Utils import lot_cache
 from cachetools import TTLCache
 
 
@@ -371,7 +372,9 @@ def _dump_locked(vertex: Vertex, lot_id: str, lots_table: list[FunPayAPI.types.L
             return False, f"{Fore.WHITE + Back.RED}!!! Incorrect limits !!!{Style.RESET_ALL}"
         
         filters = {}
-        lot = vertex.account.get_lot_fields(int(lot_id))
+        # Для решения «менять ли цену» хватает общего снимка лота (его мог только что прочитать
+        # ресток основного бота). Перед сохранением лот ниже перечитывается с FunPay.
+        lot = lot_cache.get(vertex, lot_id)
         if lot is None:
             # НЕ удаляем настройки сразу: get_lot_fields() возвращает None по наличию <p class="lead">,
             # который может появиться и не из-за реального удаления лота. Решение об удалении принимает
@@ -499,6 +502,7 @@ if __name__ == "__main__":
             )
             
         vertex._Vertex__init_account()
+        lot_cache.install(vertex)   # сохранение лота сбрасывает его общий снимок
         vertex.runner = FunPayAPI.Runner(vertex.account, vertex.old_mode_enabled)
         vertex._Vertex__update_profile()
             

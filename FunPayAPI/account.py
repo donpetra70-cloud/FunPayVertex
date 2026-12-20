@@ -1562,10 +1562,24 @@ class Account:
             "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
             "x-requested-with": "XMLHttpRequest",
         }
+        # Объект из общего снимка (Utils/lot_cache.py) сохранять нельзя: его secrets могли устареть,
+        # и сохранение вернуло бы в лот уже проданный ключ. Перед записью нужен свежий get_lot_fields.
+        if getattr(lot_fields, "from_cache", False):
+            raise RuntimeError(f"Лот {lot_fields.lot_id}: попытка сохранить лот из снимка, а не свежее чтение.")
         fields = lot_fields.renew_fields().fields
         fields["location"] = "trade"
 
-        response = self.method("post", "lots/offerSave", headers, fields, raise_not_200=True)
+        try:
+            response = self.method("post", "lots/offerSave", headers, fields, raise_not_200=True)
+        finally:
+            # Лот (возможно) изменён — общий снимок больше не верен. Сбрасываем и при ошибке:
+            # FunPay мог применить форму, даже если ответ до нас не дошёл.
+            hook = getattr(self, "lot_saved_hook", None)
+            if hook is not None:
+                try:
+                    hook(lot_fields.lot_id)
+                except Exception:
+                    logger.debug("TRACEBACK", exc_info=True)
         json_response = response.json()
         # Диагностика «тихих отказов»: FunPay может вернуть успех (url, без error), но не применить
         # форму — по этому логу видно, что именно он ответил на конкретный save.

@@ -306,6 +306,17 @@ class Database:
                     owner       TEXT,
                     expires_ts  INTEGER
                 );
+
+                -- Общий «снимок» лота (Utils/lot_cache.py): результат чтения lots/offerEdit, которым
+                -- делятся основной бот и демпер, чтобы не читать один лот дважды. Только для решений;
+                -- запись в лот — всегда со свежего чтения. payload NULL = снимок сброшен
+                -- (dropped_ts — когда: чтение, начатое раньше сброса, сохранять нельзя).
+                CREATE TABLE IF NOT EXISTS lot_snapshots (
+                    lot_id      INTEGER PRIMARY KEY,
+                    ts          REAL,
+                    payload     TEXT,
+                    dropped_ts  REAL
+                );
                 """
             )
             # Мягкая миграция существующих БД: колонка lots.active появилась позже.
@@ -918,6 +929,53 @@ class Database:
                 return True
             except sqlite3.IntegrityError:
                 return False
+
+    # ------------------------------------------------- снимки лотов (lot_snapshots)
+    _SNAP_RESET_KEY = "lot_snapshots_reset_ts"
+
+    def lot_snapshot_put(self, lot_id, payload: str, read_started: float) -> bool:
+        """Кладёт снимок лота. read_started — когда НАЧАЛОСЬ чтение с FunPay: если после этого
+        снимок сбрасывали (лот сохранили / продали), прочитанное могло устареть — не сохраняем."""
+        now = time.time()
+        with self._write_lock, self._connect() as conn:
+            row = conn.execute("SELECT dropped_ts FROM lot_snapshots WHERE lot_id = ?;",
+                               (int(lot_id),)).fetchone()
+            reset = conn.execute("SELECT value FROM meta WHERE key = ?;",
+                                 (self._SNAP_RESET_KEY,)).fetchone()
+            last_drop = max(float(row["dropped_ts"] or 0) if row else 0.0,
+                            float(reset[0]) if reset and reset[0] else 0.0)
+            if last_drop >= read_started:
+                return False
+            conn.execute(
+                "INSERT INTO lot_snapshots(lot_id, ts, payload, dropped_ts) VALUES (?, ?, ?, NULL) "
+                "ON CONFLICT(lot_id) DO UPDATE SET ts = excluded.ts, payload = excluded.payload;",
+                (int(lot_id), now, payload))
+            return True
+
+    def lot_snapshot_get(self, lot_id, max_age: float) -> str | None:
+        """Снимок лота не старше max_age секунд, либо None."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT ts, payload FROM lot_snapshots WHERE lot_id = ?;",
+                               (int(lot_id),)).fetchone()
+        if row is None or row["payload"] is None:
+            return None
+        age = time.time() - float(row["ts"] or 0)
+        return row["payload"] if 0 <= age <= max_age else None
+
+    def lot_snapshot_drop(self, lot_id=None) -> None:
+        """Сбрасывает снимок лота (None — все снимки): лот сохранён, продан или бот перезапущен."""
+        now = time.time()
+        with self._write_lock, self._connect() as conn:
+            if lot_id is None:
+                conn.execute("DELETE FROM lot_snapshots;")
+                conn.execute("INSERT INTO meta(key, value) VALUES (?, ?) "
+                             "ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+                             (self._SNAP_RESET_KEY, repr(now)))
+            else:
+                conn.execute(
+                    "INSERT INTO lot_snapshots(lot_id, ts, payload, dropped_ts) VALUES (?, NULL, NULL, ?) "
+                    "ON CONFLICT(lot_id) DO UPDATE SET payload = NULL, dropped_ts = excluded.dropped_ts;",
+                    (int(lot_id), now))
 
     def release_lot_lock(self, lot_id, owner: str) -> None:
         with self._write_lock, self._connect() as conn:
