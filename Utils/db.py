@@ -17,6 +17,7 @@ from __future__ import annotations
 import configparser
 import logging
 import os
+import re
 import sqlite3
 import time
 from datetime import datetime
@@ -53,8 +54,50 @@ def _to_db_bool(v) -> int:
     return 1 if str(v).strip().lower() in _BOOL_TRUE else 0
 
 
+# ---- Фаза 3: комбинированные лоты (shop_restock.recipe) ----
+# Состав одной продажи лота: «69x1+68x2» = 1 ключ позиции 69 и 2 ключа позиции 68 в ОДНОЙ строке
+# secrets («K69 + K68 + K68»). Пусто — обычный лот: 1 ключ позиции position_id в строке.
+BUNDLE_SEP = " + "   # разделитель ключей в одной строке secrets
+KEY_HELD = 2         # shop_keys.delivered: ключ куплен, но ждёт остальные ключи состава
+                     # (0 — строка готова к выдаче, 1 — выдана / вошла в собранную строку)
+RECIPE_MAX_PARTS = 5     # позиций в составе
+RECIPE_MAX_KEYS = 10     # ключей в одной продаже суммарно (защита от опечатки вида 68x200)
+
+
+def parse_recipe(text) -> list[tuple[int, int]]:
+    """«69x1 + 68x2» -> [(69, 1), (68, 2)]. Количество можно опустить («69» = 69x1); знак
+    количества — x / х (кириллица) / *; разделитель позиций — + или запятая. Повтор позиции
+    складывается. Порядок сохраняется — в этом порядке ключи идут в строке. ValueError с
+    понятным текстом — на любой мусор."""
+    parts = [p.strip() for p in re.split(r"[+,;]", str(text or "")) if p.strip()]
+    if not parts:
+        raise ValueError("состав пуст")
+    out: dict[int, int] = {}
+    for part in parts:
+        m = re.fullmatch(r"(\d+)(?:\s*[xXхХ*×]\s*(\d+))?", part)
+        if not m:
+            raise ValueError(f"не понял «{part}» — нужен вид ID или IDxКОЛ-ВО, например 69x1 + 68x2")
+        pid, qty = int(m.group(1)), int(m.group(2) or 1)
+        if pid < 1 or qty < 1:
+            raise ValueError(f"в «{part}» ID и количество должны быть больше 0")
+        out[pid] = out.get(pid, 0) + qty
+    if len(out) > RECIPE_MAX_PARTS:
+        raise ValueError(f"слишком много позиций в составе (максимум {RECIPE_MAX_PARTS})")
+    if sum(out.values()) > RECIPE_MAX_KEYS:
+        raise ValueError(f"слишком много ключей в одной продаже (максимум {RECIPE_MAX_KEYS})")
+    return list(out.items())
+
+
+def format_recipe(recipe, pretty: bool = False) -> str:
+    """[(69, 1), (68, 2)] -> «69x1+68x2» (для БД) или «69×1 + 68×2» (для человека)."""
+    if pretty:
+        return " + ".join(f"{p}×{q}" for p, q in recipe)
+    return "+".join(f"{p}x{q}" for p, q in recipe)
+
+
 # ---- Фаза 3: настройки авто-рестока магазина (таблица shop_restock) ----
-_SHOP_RESTOCK_COLS = ("position_id", "restock_enabled", "min_stock", "buy_restock", "units_per_sale")
+_SHOP_RESTOCK_COLS = ("position_id", "restock_enabled", "min_stock", "buy_restock", "units_per_sale",
+                      "recipe")
 
 
 def _coerce_shop_field(key: str, value):
@@ -63,6 +106,8 @@ def _coerce_shop_field(key: str, value):
         return None
     if key == "restock_enabled":
         return _to_db_bool(value)
+    if key == "recipe":
+        return str(value)
     return int(value)   # position_id / min_stock / buy_restock / units_per_sale
 
 
@@ -168,11 +213,14 @@ class Database:
                     min_stock       INTEGER DEFAULT 0,
                     buy_restock     INTEGER DEFAULT 0,
                     units_per_sale  INTEGER DEFAULT 1,
+                    recipe          TEXT,                -- состав комбо-лота «69x1+68x2»; NULL — обычный лот
                     updated_at      TEXT
                 );
 
                 -- Фаза 3: буфер купленных ключей («оплаченные ключи не теряются»). Купили -> сюда
                 -- (delivered=0) -> записали в secrets FunPay -> delivered=1. При сбое/рестарте досылаем.
+                -- code = готовая строка secrets (у комбо-лота — «KEY + KEY + KEY», unit_cost — за всю
+                -- строку); delivered=2 — ключ комбо-лота куплен, но ждёт остальные ключи состава.
                 CREATE TABLE IF NOT EXISTS shop_keys (
                     id          INTEGER PRIMARY KEY AUTOINCREMENT,
                     lot_id      INTEGER,
@@ -230,6 +278,10 @@ class Database:
                 conn.execute("DROP TABLE lot_locks;")
                 conn.execute("CREATE TABLE lot_locks (lot_id INTEGER PRIMARY KEY, owner TEXT, "
                              "expires_ts INTEGER);")
+            # shop_restock.recipe (состав комбо-лота) появился позже — мягкая миграция.
+            rcols = {r["name"] for r in conn.execute("PRAGMA table_info(shop_restock);")}
+            if rcols and "recipe" not in rcols:
+                conn.execute("ALTER TABLE shop_restock ADD COLUMN recipe TEXT;")
             # shop_keys.unit_cost (закупочная цена ключа) появилась позже — мягкая миграция.
             # У старых ключей закупка останется NULL: авто-снижение цены они блокируют (безопасно).
             kcols = {r["name"] for r in conn.execute("PRAGMA table_info(shop_keys);")}
@@ -534,7 +586,7 @@ class Database:
 
     def set_shop_restock(self, lot_id, **fields) -> None:
         """Создаёт/обновляет строку рестока лота. Принимает подмножество _SHOP_RESTOCK_COLS
-        (position_id / restock_enabled / min_stock / buy_restock / units_per_sale)."""
+        (position_id / restock_enabled / min_stock / buy_restock / units_per_sale / recipe)."""
         updates = {k: fields[k] for k in _SHOP_RESTOCK_COLS if k in fields}
         with self._write_lock, self._connect() as conn:
             conn.execute("INSERT OR IGNORE INTO shop_restock(lot_id, updated_at) VALUES (?, ?);",
@@ -551,26 +603,87 @@ class Database:
 
     # ---------------------------------------- Фаза 3: shop_keys (буфер ключей)
     def add_shop_keys(self, lot_id, position_id, purchase_id, codes: Iterable[str],
-                      unit_cost=None) -> int:
-        """Кладёт купленные коды в буфер (delivered=0). unit_cost — закупочная цена ЗА ключ
-        (для авто-цены: снижать продажу можно, только когда дорогие ключи распроданы).
-        Возвращает число сохранённых непустых кодов."""
+                      unit_cost=None, recipe=None) -> int:
+        """Кладёт купленные коды в буфер. unit_cost — закупочная цена ЗА ключ (для авто-цены:
+        снижать продажу можно, только когда дорогие ключи распроданы).
+
+        recipe — состав одной продажи лота [(position_id, кол-во), ...] (см. parse_recipe).
+        Обычный лот (recipe пуст или в нём один ключ): каждый код — готовая строка (delivered=0).
+        Комбо-лот: коды копятся отложенными (delivered=KEY_HELD) по позициям, и как только
+        набирается полный состав, собирается строка «K + K + K» в порядке состава — она и есть
+        строка secrets, её unit_cost = сумма закупок ключей (None, если хоть одна неизвестна).
+        Неполной строкой ключи в лот не попадают никогда. Всё — в одной транзакции.
+        Возвращает число строк, ставших готовыми к выдаче."""
         codes = [str(c).strip() for c in codes if c is not None and str(c).strip()]
-        if not codes:
+        recipe = [(int(p), int(q)) for p, q in (recipe or [])]
+        combo = sum(q for _, q in recipe) > 1
+        if not codes and not combo:
             return 0
         now = _now()
+        lot = int(lot_id)
         pid = int(position_id) if position_id is not None else None
         buy = int(purchase_id) if purchase_id is not None else None
         try:
             cost = float(unit_cost) if unit_cost is not None else None
         except (TypeError, ValueError):
             cost = None
-        rows = [(int(lot_id), pid, buy, c, now, cost) for c in codes]
+        ins = ("INSERT INTO shop_keys(lot_id, position_id, purchase_id, code, created_at, delivered, "
+               "unit_cost) VALUES (?, ?, ?, ?, ?, ?, ?);")
         with self._write_lock, self._connect() as conn:
-            conn.executemany(
-                "INSERT INTO shop_keys(lot_id, position_id, purchase_id, code, created_at, delivered, "
-                "unit_cost) VALUES (?, ?, ?, ?, ?, 0, ?);", rows)
-        return len(codes)
+            if not combo:
+                conn.executemany(ins, [(lot, pid, buy, c, now, 0, cost) for c in codes])
+                return len(codes)
+            # Пулы ключей по позициям состава: сначала уже отложенные (старые — первыми), затем новые.
+            # Элемент: (id отложенной строки | None для нового кода, код, закупка).
+            pools: dict[int, list] = {p: [] for p, _ in recipe}
+            for h in conn.execute("SELECT id, position_id, code, unit_cost FROM shop_keys "
+                                  "WHERE delivered = ? AND lot_id = ? ORDER BY id;", (KEY_HELD, lot)):
+                if h["position_id"] in pools:
+                    pools[h["position_id"]].append((h["id"], h["code"], h["unit_cost"]))
+            stray = []   # коды позиции, которой в составе уже нет (состав сменили, пока ждали заказ)
+            if pid in pools:
+                pools[pid].extend((None, c, cost) for c in codes)
+            else:
+                stray = codes
+            ready = min(len(pools[p]) // q for p, q in recipe)
+            consumed = []
+            for i in range(ready):
+                group = [it for p, q in recipe for it in pools[p][i * q:(i + 1) * q]]
+                costs = [g[2] for g in group]
+                line_cost = sum(float(x) for x in costs) if all(x is not None for x in costs) else None
+                conn.execute(ins, (lot, pid, buy, BUNDLE_SEP.join(g[1] for g in group), now, 0, line_cost))
+                consumed += [(g[0],) for g in group if g[0] is not None]
+            # Отложенные ключи, вошедшие в строку, закрываем: дальше живёт только собранная строка.
+            if consumed:
+                conn.executemany("UPDATE shop_keys SET delivered = 1 WHERE id = ?;", consumed)
+            # Новые коды, не вошедшие в строку, откладываем до прихода остальных ключей состава.
+            rest = [(lot, p, buy, it[1], now, KEY_HELD, it[2])
+                    for p, q in recipe for it in pools[p][ready * q:] if it[0] is None]
+            rest += [(lot, pid, buy, c, now, KEY_HELD, cost) for c in stray]
+            if rest:
+                conn.executemany(ins, rest)
+        return ready
+
+    def assemble_shop_lines(self, lot_id, recipe) -> int:
+        """Собирает строки из уже купленных отложенных ключей (без новой покупки): нужно, когда
+        состав поменяли в панели или недостающий ключ докуплен отдельным заказом. Обычный лот —
+        отложенные ключи его позиции просто выпускаются строками. -> число готовых строк."""
+        recipe = [(int(p), int(q)) for p, q in (recipe or [])]
+        if sum(q for _, q in recipe) > 1:
+            return self.add_shop_keys(lot_id, None, None, [], recipe=recipe)
+        if not recipe:
+            return 0
+        with self._write_lock, self._connect() as conn:
+            cur = conn.execute("UPDATE shop_keys SET delivered = 0 WHERE delivered = ? AND lot_id = ? "
+                               "AND position_id = ?;", (KEY_HELD, int(lot_id), recipe[0][0]))
+            return cur.rowcount
+
+    def held_by_position(self, lot_id) -> dict[int, int]:
+        """Отложенные ключи лота: {position_id: сколько куплено и ждёт остальные ключи состава}."""
+        with self._connect() as conn:
+            return {r["position_id"]: r["n"] for r in conn.execute(
+                "SELECT position_id, COUNT(*) AS n FROM shop_keys WHERE delivered = ? AND lot_id = ? "
+                "GROUP BY position_id;", (KEY_HELD, int(lot_id)))}
 
     def get_stock_costs(self, lot_id, codes: Iterable[str]) -> tuple[float | None, bool]:
         """Закупочные цены ключей, которые сейчас в продаже (по строкам secrets лота).

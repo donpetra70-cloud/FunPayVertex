@@ -9,6 +9,12 @@
     цена магазина роли не играет, а курс вниз не снижает минималку, пока дорогие ключи не проданы;
   * лоты БЕЗ рестока (привязка только ради порога) — по цене магазина, раз в priceSyncInterval
     (sync_prices), т.к. покупок, от которых можно считать, у них нет.
+
+Комбинированные лоты (shop_restock.recipe, например «69x1+68x2»): одна продажа FunPay = несколько
+ключей РАЗНЫХ позиций магазина в одной строке secrets («K69 + K68 + K68»). Порог и докупка
+считаются в ПРОДАЖАХ (строках); на каждую позицию состава уходит свой заказ в магазин, строка
+собирается, когда пришли все ключи (Database.add_shop_keys), а себестоимость продажи = сумма
+закупок всех её ключей. Для лотов без рестока — сумма цен магазина по составу.
 """
 from __future__ import annotations
 
@@ -18,6 +24,7 @@ import time
 from threading import Thread, Event
 
 from Utils.shop_client import ShopAPIError
+from Utils.db import BUNDLE_SEP, parse_recipe, format_recipe
 
 logger = logging.getLogger("FPV.shop")
 
@@ -121,6 +128,63 @@ def _shop_stock(pos) -> int | None:
     return None
 
 
+def _recipe(row) -> list[tuple[int, int]]:
+    """Состав одной продажи лота: [(position_id, кол-во ключей), ...]. Обычный лот —
+    [(position_id, 1)]. ValueError — если состав в БД не разбирается (панель такое не сохраняет;
+    вызывающий обязан НЕ покупать: с неверным составом покупатель получил бы не тот товар)."""
+    try:
+        raw = row["recipe"]
+    except (KeyError, IndexError):
+        raw = None
+    if raw not in (None, ""):
+        return parse_recipe(raw)
+    return [(int(row["position_id"]), 1)]
+
+
+def _is_combo(recipe) -> bool:
+    return sum(q for _, q in recipe) > 1
+
+
+def _lot_recipe(v, lot_id):
+    """Состав лота по БД; None — строки нет/позиция не привязана/состав битый (обращаться как с
+    обычным лотом: ключ уже куплен, собрать его не с чем)."""
+    try:
+        row = v.db.get_shop_restock(lot_id)
+        if row is None or row["position_id"] is None:
+            return None
+        return _recipe(row)
+    except Exception:
+        logger.debug("TRACEBACK", exc_info=True)
+        return None
+
+
+def _buffer_codes(v, lot_id, position_id, purchase_id, codes, unit_cost) -> int:
+    """Купленные коды -> буфер. Единая точка для всех путей прихода кодов (обычная покупка, заказ
+    «под заказ», сверка). У комбо-лота коды откладываются, пока не придут ключи всех позиций
+    состава, и тогда собираются в строку. -> число строк, готовых к выдаче."""
+    recipe = _lot_recipe(v, lot_id)
+    ready = v.db.add_shop_keys(lot_id, position_id, purchase_id, codes, unit_cost=unit_cost, recipe=recipe)
+    if recipe and _is_combo(recipe):
+        logger.info(f"Ресток: комбо-лот {lot_id} — позиция {position_id}: получено {len(codes)} "
+                    f"ключ(ей), собрано строк: {ready}")
+    return ready
+
+
+def _lines_available(recipe, stocks, held) -> tuple[int | None, int | None]:
+    """Сколько продаж можно собрать из стока магазина и уже отложенных ключей.
+    -> (число продаж или None — без ограничения, позиция-ограничитель или None).
+    stocks: {position_id: штук или None}; None целиком — сток неизвестен."""
+    best = short = None
+    for pid, qty in recipe:
+        st = None if stocks is None else stocks.get(pid)
+        if st is None:
+            continue
+        n = (st + held.get(pid, 0)) // qty
+        if best is None or n < best:
+            best, short = n, pid
+    return best, short
+
+
 def sync_prices(v) -> int:
     """Один проход синка цены магазина — ТОЛЬКО для лотов, привязанных к позиции без рестока
     (у лотов с рестоком себестоимость считается по факту закупки, см. _flush_fresh).
@@ -137,26 +201,34 @@ def sync_prices(v) -> int:
         lot_id = row["lot_id"]
         position_id = row["position_id"]
         try:
-            if _sync_one(v, lot_id, position_id):
+            if _sync_one(v, lot_id, _recipe(row)):
                 updated += 1
         except ShopAPIError as e:
             logger.warning(f"Shop: позиция {position_id} (лот {lot_id}) не прочитана: {e}")
+        except ValueError as e:
+            logger.warning(f"Shop: у лота {lot_id} не разобран состав — синк цены пропущен: {e}")
         except Exception:
             logger.debug("TRACEBACK", exc_info=True)
     return updated
 
 
-def _sync_one(v, lot_id, position_id) -> bool:
-    """Читает цену позиции магазина, пишет её в product_price лота (если изменилась) и держит
-    ПОЛ ЦЕНЫ на самом лоте FunPay для лотов вне демпера. True — если что-то реально изменил."""
-    pos = _position(v, position_id)
-    try:
-        price = float(pos.get("price"))
-    except (TypeError, ValueError):
-        return False
-    if price <= 0:
-        logger.warning(f"Shop: позиция {position_id} вернула цену {price} — пропуск (защита от битой цены)")
-        return False
+def _sync_one(v, lot_id, recipe) -> bool:
+    """Читает цены позиций магазина по составу лота, пишет себестоимость ОДНОЙ ПРОДАЖИ (сумма
+    цена × кол-во по составу; у обычного лота — просто цена позиции) в product_price лота, если
+    изменилась, и держит ПОЛ ЦЕНЫ на самом лоте FunPay для лотов вне демпера.
+    True — если что-то реально изменил."""
+    price = 0.0
+    for position_id, qty in recipe:
+        try:
+            part = float(_position(v, position_id).get("price"))
+        except (TypeError, ValueError):
+            return False
+        if part <= 0:
+            logger.warning(f"Shop: позиция {position_id} вернула цену {part} — пропуск "
+                           "(защита от битой цены)")
+            return False
+        price += part * qty
+    price = round(price, 6)
 
     dump_row = v.db.get_dumping_lot(lot_id)
     if dump_row is None:
@@ -403,7 +475,7 @@ def restock_lots(v) -> int:
         try:
             appended, bought = _restock_one(v, row)
             done += 1 if appended else 0
-            buys += 1 if bought else 0
+            buys += int(bought)
         except Exception:
             logger.debug("TRACEBACK", exc_info=True)
     try:
@@ -499,8 +571,8 @@ def _resolve_awaiting(v, intent) -> str:
     if codes:
         already = purchase_id is not None and db.count_purchase_keys(purchase_id) > 0
         if not already:
-            db.add_shop_keys(lot_id, intent["position_id"], purchase_id, codes,
-                             unit_cost=_order_unit_cost(order, len(codes)))
+            _buffer_codes(v, lot_id, intent["position_id"], purchase_id, codes,
+                          _order_unit_cost(order, len(codes)))
         db.set_purchase_intent(intent["id"], "done")
         logger.info(f"$GREENРесток: заказ {order_id} (лот {lot_id}) выдал {len(codes)} код(ов) — "
                     f"в буфере, дописываю в FunPay.")
@@ -589,6 +661,8 @@ def _deliver_lot(v, lot_id) -> bool:
     Не дописалось — ключи остаются в буфере, ближайший проход рестока дошлёт. Владелец замка —
     свой ("restock_wait"): один owner должен жить в одном потоке (см. Database.acquire_lot_lock)."""
     db = v.db
+    if db.count_undelivered_keys(lot_id) == 0:
+        return False   # комбо-лот: пришла только часть состава — строка ещё не собрана, писать нечего
     if not db.acquire_lot_lock(lot_id, "restock_wait", ttl=LOT_LOCK_TTL):
         logger.debug(f"Ресток: лот {lot_id} занят (демпер/ресток) — досыл кодов заказа в следующем цикле")
         return False
@@ -699,7 +773,7 @@ def _reconcile_intents(v) -> None:
                     unit = float(purch.get("total_price")) / (int(purch.get("quantity") or 0) or len(codes))
                 except (TypeError, ValueError, ZeroDivisionError):
                     unit = None
-                db.add_shop_keys(it["lot_id"], it["position_id"], purchase_id, codes, unit_cost=unit)
+                _buffer_codes(v, it["lot_id"], it["position_id"], purchase_id, codes, unit)
                 _notify_ok(v, f"Сверка: восстановил <b>{len(codes)}</b> ключ(ей) покупки {purchase_id} "
                               f"для лота <code>{it['lot_id']}</code> — допишу в лот в этом же цикле.")
             db.set_purchase_intent(it["id"], "done", purchase_id=purchase_id)
@@ -707,8 +781,8 @@ def _reconcile_intents(v) -> None:
             logger.debug("TRACEBACK", exc_info=True)
 
 
-def _restock_one(v, row) -> tuple[bool, bool]:
-    """Ресток одного лота. -> (пополнили_ли_FunPay, была_ли_покупка)."""
+def _restock_one(v, row) -> tuple[bool, int]:
+    """Ресток одного лота. -> (пополнили_ли_FunPay, число покупок в магазине)."""
     db = v.db
     lot_id = row["lot_id"]
     min_stock = row["min_stock"] or 0
@@ -733,17 +807,31 @@ def _restock_one(v, row) -> tuple[bool, bool]:
     # лота не грузим и покупку не пробуем (раньше каждый проход был: страница FunPay + баланс +
     # позиция + заведомо провальный POST /purchase на каждый пустой лот — кормило 429 от FunPay).
     # Исключение — невыданные ключи в буфере: их надо дослать независимо от стока.
-    position_id = row["position_id"]
-    has_buffer = db.count_undelivered_keys(lot_id) > 0
     try:
-        stock = _shop_stock(_position(v, position_id))
+        recipe = _recipe(row)
+    except ValueError as e:
+        _alert(v, f"recipe_{lot_id}",
+               f"У лота <code>{lot_id}</code> не разобран состав ({e}) — ресток пропущен. "
+               "Задайте состав заново в панели «Магазин / Ресток».")
+        return False, False
+    # Комбо-лот: из уже купленных отложенных ключей могла набраться полная строка (недостающий
+    # ключ докуплен отдельно / состав поменяли) — собираем без покупки.
+    if db.held_by_position(lot_id):
+        db.assemble_shop_lines(lot_id, recipe)
+    held = db.held_by_position(lot_id)
+    has_buffer = db.count_undelivered_keys(lot_id) > 0
+    stocks: dict | None = {}
+    try:
+        for pid, _ in recipe:
+            stocks[pid] = _shop_stock(_position(v, pid))
     except Exception as e:
-        logger.warning(f"Ресток: позиция {position_id} (лот {lot_id}) не прочитана: {e}")
+        logger.warning(f"Ресток: позиции лота {lot_id} не прочитаны: {e}")
         if not has_buffer:
             return False, False
-        stock = None   # буфер дослать надо; покупка ниже сама упрётся в недоступную позицию
-    if stock is not None and stock < 1:
-        _note_no_stock(v, position_id, lot_id)
+        stocks = None   # буфер дослать надо; покупка ниже сама упрётся в недоступную позицию
+    can, short = _lines_available(recipe, stocks, held)
+    if can is not None and can < 1:   # хотя бы одной позиции не хватает на одну продажу
+        _note_no_stock(v, short, lot_id)
         if not has_buffer:
             return False, False
 
@@ -753,66 +841,108 @@ def _restock_one(v, row) -> tuple[bool, bool]:
         logger.debug(f"Ресток: лот {lot_id} занят демпером — пропуск до следующего цикла")
         return False, False
     try:
-        return _restock_one_locked(v, row, min_stock, buy_restock, stock)
+        return _restock_one_locked(v, row, min_stock, buy_restock, recipe, stocks)
     finally:
         db.release_lot_lock(lot_id, "restock")
 
 
-def _restock_one_locked(v, row, min_stock: int, buy_restock: int,
-                        stock: int | None = None) -> tuple[bool, bool]:
-    """Тело рестока одного лота (замок лота уже взят вызывающим). stock — сколько штук магазин
-    может продать сейчас (None — без ограничения): покупаем не больше этого."""
+def _restock_one_locked(v, row, min_stock: int, buy_restock: int, recipe,
+                        stocks: dict | None = None) -> tuple[bool, int]:
+    """Тело рестока одного лота (замок лота уже взят вызывающим). min_stock и buy_restock — в
+    ПРОДАЖАХ (строках secrets). recipe — состав одной продажи [(позиция, кол-во)]; stocks —
+    сток магазина по позициям ({id: штук | None}, None целиком — неизвестен): покупаем не больше,
+    чем хватит на полные строки. -> (пополнили_ли_FunPay, число покупок в магазине)."""
     db, shop, acc = v.db, v.shop, v.account
     lot_id = row["lot_id"]
-    position_id = row["position_id"]
 
     lot_fields = acc.get_lot_fields(int(lot_id))
     if lot_fields is None:
         logger.debug(f"Ресток: лот {lot_id} не найден на FunPay — пропуск")
-        return False, False
+        return False, 0
     if lot_fields.fields.get("auto_delivery", "") != "on":
         _alert(v, f"noad_{lot_id}",
                f"Лот <code>{lot_id}</code> помечен для рестока, но у него ВЫКЛЮЧЕНА Авто-выдача FunPay — "
                "докупка невозможна (некуда класть ключи). Включите Авто-выдачу на лоте.")
-        return False, False
+        return False, 0
 
     # 1) Досыл из буфера (коды прошлого сбоя) ДО решения о покупке. Если досыл не удался (save_lot
     #    упал) — не покупаем ещё (не компаундим), подождём следующего цикла.
     _flush_buffer(v, lot_id, lot_fields)
     if db.count_undelivered_keys(lot_id) > 0:
-        return False, False
-    if stock is not None and stock < 1:
-        return False, False   # буфер дослан, а докупать нечего — сток магазина пуст
+        return False, 0
+    held = db.held_by_position(lot_id)
+    can, _short = _lines_available(recipe, stocks, held)
+    if can is not None and can < 1:
+        return False, 0   # буфер дослан, а докупать нечего — стока магазина нет и на одну продажу
 
     current = _secrets_lines(lot_fields.fields.get("secrets", ""))
     if len(current) >= min_stock:
-        return False, False
+        return False, 0
 
     # Стока меньше докупки — берём сколько есть (раньше POST падал бы с insufficient_products и лот
     # не пополнялся вовсе, пока магазин не наберёт полную партию).
-    if stock is not None and stock < buy_restock:
-        logger.info(f"Ресток: лот {lot_id} — в DPGame только {stock} из {buy_restock}, покупаю {stock}")
-        buy_restock = stock
+    if can is not None and can < buy_restock:
+        logger.info(f"Ресток: лот {lot_id} — стока DPGame хватает на {can} из {buy_restock} продаж(и), "
+                    f"покупаю на {can}")
+        buy_restock = can
+    # Что заказать: на каждую позицию состава — ключи на buy_restock продаж минус уже купленные и
+    # отложенные (остаток прошлой неполной закупки). Некомплект в лот не пишется никогда.
+    need = [(pid, buy_restock * qty - held.get(pid, 0)) for pid, qty in recipe]
+    need = [(pid, n) for pid, n in need if n > 0]
+    if not need:
+        return False, 0
 
-    # 2) Проверка баланса и цены (позиция — из кэша прохода).
+    # 2) Проверка баланса и цен СРАЗУ НА ВЕСЬ СОСТАВ (позиции — из кэша прохода): не начинаем
+    #    закупку комбо, на которую заведомо не хватит денег — иначе часть ключей зависнет без пары.
     try:
         balance = float(shop.get_me().get("balance") or 0)
-        price = float(_position(v, position_id).get("price") or 0)
+        prices = {pid: float(_position(v, pid).get("price") or 0) for pid, _ in need}
     except Exception as e:
         logger.warning(f"Ресток: не удалось получить баланс/цену DPGame (лот {lot_id}): {e}")
-        return False, False
-    cost = price * buy_restock
+        return False, 0
+    cost = sum(prices[pid] * n for pid, n in need)
     if balance < cost:
         _alert(v, "dpgame_no_balance",
                f"Закончился баланс DPGame — не могу пополнить лот <code>{lot_id}</code> "
                f"(нужно ~{cost:.3f}, на балансе {balance:.3f}). Пополните баланс — ресток возобновится сам.")
-        return False, False
+        return False, 0
 
-    # 3) Покупка. Интент пишется ДО POST: если ответ потеряется, сверка найдёт покупку в истории
-    #    магазина и доберёт коды — повторной покупки (двойного списания) не будет.
-    intent_id = db.add_purchase_intent(lot_id, position_id, buy_restock)
+    # 3) Покупки: по одной на позицию состава. Первая же неудача останавливает закупку лота —
+    #    уже купленные ключи остаются отложенными и в следующем проходе докупается только недостающее.
+    bought = 0
+    for pid, n in need:
+        did_buy, go_on = _buy_position(v, lot_id, pid, n, prices[pid])
+        bought += 1 if did_buy else 0
+        if not go_on:
+            break
+    if not bought or db.count_undelivered_keys(lot_id) == 0:
+        # Ничего не куплено, либо строки ещё не собрались (ждём заказ «под заказ» / сверку /
+        # недостающую позицию) — дописывать в FunPay пока нечего.
+        return False, bought
+
+    # 5) Дописать в FunPay: СВЕЖИЙ слепок лота. Старый пережил несколько HTTP-вызовов — за это время
+    #    Авто-выдача могла продать ключ (строка secrets исчезает на FunPay), и сохранение старого
+    #    слепка воскресило бы проданный ключ (двойная продажа). Дозаписываем строго в конец.
+    fresh = acc.get_lot_fields(int(lot_id))
+    if fresh is None:
+        _alert(v, f"refetch_{lot_id}",
+               f"Лот <code>{lot_id}</code> не перечитался после покупки — ключи в буфере, "
+               "дошлю в следующем цикле.")
+        return False, bought
+
+    return _flush_fresh(v, lot_id, fresh), bought
+
+
+def _buy_position(v, lot_id, position_id, quantity: int, price: float) -> tuple[bool, bool]:
+    """Одна покупка в магазине: quantity ключей позиции position_id для лота lot_id; коды — в буфер.
+    -> (прошла_ли_покупка, можно_ли_покупать_остальные_позиции_состава). «Дальше нельзя» — при
+    любом сбое или неясном исходе: остальное не покупаем, пока сверка не разберётся."""
+    db, shop = v.db, v.shop
+    # Интент пишется ДО POST: если ответ потеряется, сверка найдёт покупку в истории магазина и
+    # доберёт коды — повторной покупки (двойного списания) не будет.
+    intent_id = db.add_purchase_intent(lot_id, position_id, quantity)
     try:
-        purchase = shop.purchase(position_id, buy_restock)
+        purchase = shop.purchase(position_id, quantity)
     except ShopAPIError as e:
         # Неоднозначный исход: сетевой сбой ИЛИ 5xx (шлюз/сервер мог провести покупку и потерять
         # ответ — классика двойного списания). Интент остаётся pending — лот заблокирован от новых
@@ -843,19 +973,20 @@ def _restock_one_locked(v, row, min_stock: int, buy_restock: int,
         # Позиция «под заказ»: деньги списаны, код магазин выкупает у поставщика (от секунд до суток).
         # Интент -> awaiting (лот заблокирован от повторных покупок); коды ждёт поток-ожидатель
         # (poll_awaiting_orders) с экспоненциальной паузой — первый опрос через orderPollStart с.
+        # Остальные позиции состава покупаем дальше: их ключи подождут этот заказ отложенными.
         db.set_purchase_intent(intent_id, "awaiting", purchase_id=purchase_id, order_id=order_id)
         db.schedule_intent_poll(intent_id, 0, int(time.time() + _poll_delay(v, 0)))
         ORDER_WAKE.set()
-        logger.info(f"Ресток: лот {lot_id} — позиция под заказ, заказ {order_id} в обработке, "
-                    f"жду коды (первый опрос через {_poll_delay(v, 0)} с).")
-        return False, True
+        logger.info(f"Ресток: лот {lot_id} — позиция {position_id} под заказ, заказ {order_id} в "
+                    f"обработке, жду коды (первый опрос через {_poll_delay(v, 0)} с).")
+        return True, True
     if not codes:
         # Куплено, но кодов в ответе нет (аномалия API). С purchase_id сверка доберёт их через
         # get_purchase; без него интент остаётся pending — доберём по истории.
         if purchase_id is not None:
             db.set_purchase_intent(intent_id, "orphan", purchase_id=purchase_id)
         logger.warning(f"Ресток: покупка для лота {lot_id} вернула 0 кодов — доберу сверкой")
-        return False, True
+        return True, False
 
     # 4) БУФЕР ПЕРВЫМ — деньги потрачены, коды не теряем. unit_cost — для авто-цены (снижение
     #    продажи возможно только после распродажи ключей, купленных дороже): фактическая закупка из
@@ -867,7 +998,7 @@ def _restock_one_locked(v, row, min_stock: int, buy_restock: int,
     except (TypeError, ValueError, ZeroDivisionError):
         unit = price
     try:
-        db.add_shop_keys(lot_id, position_id, purchase_id, codes, unit_cost=unit)
+        _buffer_codes(v, lot_id, position_id, purchase_id, codes, unit)
         db.set_purchase_intent(intent_id, "done", purchase_id=purchase_id)
     except Exception:
         # Деньги потрачены, а буфер не записался: интент с purchase_id -> orphan, сверка доберёт
@@ -878,19 +1009,8 @@ def _restock_one_locked(v, row, min_stock: int, buy_restock: int,
         _alert(v, f"buffail_{lot_id}",
                f"Купил ключи для лота <code>{lot_id}</code> (покупка {purchase_id}), но не смог записать "
                "их в буфер БД! Коды доберу из истории покупок в следующем цикле.")
-        return False, True
-
-    # 5) Дописать в FunPay: СВЕЖИЙ слепок лота. Старый пережил несколько HTTP-вызовов — за это время
-    #    Авто-выдача могла продать ключ (строка secrets исчезает на FunPay), и сохранение старого
-    #    слепка воскресило бы проданный ключ (двойная продажа). Дозаписываем строго в конец.
-    fresh = acc.get_lot_fields(int(lot_id))
-    if fresh is None:
-        _alert(v, f"refetch_{lot_id}",
-               f"Лот <code>{lot_id}</code> не перечитался после покупки — ключи в буфере, "
-               "дошлю в следующем цикле.")
-        return False, True
-
-    return _flush_fresh(v, lot_id, fresh), True
+        return True, False
+    return True, True
 
 
 def _set_floor_cost(v, lot_id, floor_cost: float, all_known: bool, dump_row) -> bool:
@@ -1039,6 +1159,10 @@ def _flush_buffer(v, lot_id, lot_fields) -> bool:
     except Exception:
         logger.debug("TRACEBACK", exc_info=True)
 
+    recipe = _lot_recipe(v, lot_id)
+    what = "ключ(ей)"
+    if recipe and _is_combo(recipe) and any(BUNDLE_SEP in c for c in to_append):
+        what = f"комплект(ов) [{format_recipe(recipe, pretty=True)}]"
     _notify_ok(v, f"Лот {_lot_ref(v, lot_id, lot_fields)} пополнен на <b>{len(to_append)}</b> "
-                  f"ключ(ей) из DPGame{cost_note}.")
+                  f"{what} из DPGame{cost_note}.")
     return True

@@ -639,8 +639,53 @@ def test_panel():
     check("enable: без докупки -> отказ", shop_cp.can_enable_restock(db.get_shop_restock(600))[0] is False)
     db.set_shop_restock(600, buy_restock=10)
     check("enable: настроенный лот -> ок", shop_cp.can_enable_restock(db.get_shop_restock(600))[0] is True)
-    check("panel text: поле units_per_sale убрано",
-          "за 1 продажу" not in shop_cp.format_shop_panel_text(v, 500))
+    # Состав комбо-лота: «69x1 + 68x2» — разбор, проверка позиций магазином, панель
+    from Utils.db import parse_recipe, format_recipe
+    check("recipe: разбор «69x1 + 68x2»", parse_recipe("69x1 + 68x2") == [(69, 1), (68, 2)])
+    check("recipe: кириллическая х, *, запятая, без количества",
+          parse_recipe("69х1, 68*2 + 70") == [(69, 1), (68, 2), (70, 1)])
+    check("recipe: повтор позиции складывается", parse_recipe("69 + 69x2") == [(69, 3)])
+    check("recipe: формат для БД и для человека",
+          format_recipe([(69, 1), (68, 2)]) == "69x1+68x2"
+          and format_recipe([(69, 1), (68, 2)], pretty=True) == "69×1 + 68×2")
+    for bad in ("", "abc", "69x0", "69x", "x2", "69x1 + ", "69x11", "1+2+3+4+5+6"):
+        try:
+            parse_recipe(bad)
+            ok_bad = bad == "69x1 + "      # хвостовой «+» прощаем
+        except ValueError:
+            ok_bad = bad != "69x1 + "
+        check(f"recipe: «{bad}» -> {'принят' if bad == '69x1 + ' else 'отказ'}", ok_bad)
+
+    vc = _FakeV(db, _FakeShop({67: 0.001, 68: 0.5, 69: 2.0}))
+    ok_r, txt_r = shop_cp.set_recipe(vc, 510, "69x1 + 68x2")
+    row_r = db.get_shop_restock(510)
+    check("set_recipe: сохранён состав, position_id = первая позиция",
+          ok_r and row_r["recipe"] == "69x1+68x2" and row_r["position_id"] == 69)
+    check("set_recipe: ответ с позициями, строкой KEY + KEY + KEY и суммой закупки 3",
+          "KEY + KEY + KEY" in txt_r and "POS69" in txt_r and "POS68" in txt_r and "<b>3</b>" in txt_r)
+    check("set_recipe: несуществующая позиция -> отказ, состав не тронут",
+          shop_cp.set_recipe(_FakeV(db, _FakeShop({69: 2.0}, errors=[68])), 510, "69x1 + 68x3")[0] is False
+          and db.get_shop_restock(510)["recipe"] == "69x1+68x2")
+    check("set_recipe: мусор -> отказ", shop_cp.set_recipe(vc, 510, "69 и 68")[0] is False)
+    check("set_recipe: магазин выключен -> отказ", shop_cp.set_recipe(_FakeV(db, None), 510, "69x1+68x2")[0] is False)
+    txt_r = shop_cp.format_shop_panel_text(vc, 510)
+    check("panel: комбо-лот показывает состав, позиции и закупку за продажу",
+          "69×1 + 68×2" in txt_r and "POS69" in txt_r and "POS68" in txt_r
+          and "Закупка за одну продажу сейчас: <b>3</b>" in txt_r)
+    db.set_shop_restock(510, buy_restock=4)
+    check("panel: расчёт докупки по позициям (69 — 4 шт., 68 — 8 шт.)",
+          "позиция 69 — 4 шт." in shop_cp.format_shop_panel_text(vc, 510)
+          and "позиция 68 — 8 шт." in shop_cp.format_shop_panel_text(vc, 510))
+    db.add_shop_keys(510, 69, 900, ["HELD-69"], unit_cost=2.0, recipe=[(69, 1), (68, 2)])
+    check("panel: отложенные ключи видны", "ждёт остальные ключи" in shop_cp.format_shop_panel_text(vc, 510)
+          and "позиция 69 — 1 шт." in shop_cp.format_shop_panel_text(vc, 510))
+    check("set_recipe: «69» -> обычный лот, состав очищен",
+          shop_cp.set_recipe(vc, 510, "69")[0] and db.get_shop_restock(510)["recipe"] is None)
+    shop_cp.set_recipe(vc, 510, "69x1 + 68x2")
+    check("привязка по ID сбрасывает состав (лот снова обычный)",
+          shop_cp.bind_position(vc, 510, "67")[0] and db.get_shop_restock(510)["recipe"] is None
+          and db.get_shop_restock(510)["position_id"] == 67)
+    check("panel: обычный лот — без блока комбо", "Комбо-лот" not in shop_cp.format_shop_panel_text(v, 500))
 
     # текст панели
     txt = shop_cp.format_shop_panel_text(v, 500)
@@ -1187,6 +1232,276 @@ def test_restock():
     check("авто-цена@докуп: дорогие проданы -> снижена до 2.35", acc.lot_prices[L] == 2.35)
 
 
+class _ShortShop(_FakeShop):
+    """Магазин, который по позиции short_pos на первой её покупке выдаёт на 1 код меньше заказанного."""
+    short_pos = None
+    _shorted = False
+
+    def purchase(self, position_id, quantity=1):
+        rec = super().purchase(position_id, quantity)
+        if position_id == self.short_pos and not self._shorted:
+            self._shorted = True
+            rec["products"] = rec["products"][:-1]
+        return rec
+
+
+class _FailPosShop(_FakeShop):
+    """Магазин, который отказывает в покупке позиций из fail_pos (insufficient_products), пока они там."""
+    fail_pos = ()
+
+    def purchase(self, position_id, quantity=1):
+        if position_id in self.fail_pos:
+            self.purchase_calls += 1
+            raise ShopAPIError(400, "insufficient_products", "err")
+        return super().purchase(position_id, quantity)
+
+
+def _parts(line):
+    from Utils.db import BUNDLE_SEP
+    return line.split(BUNDLE_SEP)
+
+
+def _pos_of(code):
+    """Мок-магазин выдаёт коды вида K<позиция>-<покупка>-<n> -> позиция."""
+    return int(code[1:].split("-")[0])
+
+
+def test_combo():
+    print("\n=== комбо-лоты: состав «69x1 + 68x2» -> строка KEY + KEY + KEY ===")
+    from Utils import shop_sync
+    R = [(69, 1), (68, 2)]
+
+    # ---- БД: сборка строк из ключей разных позиций
+    db = fresh_db("vtx_test_combo_db.db")
+    check("db: пришли только ключи 69 -> строк нет, 2 отложены",
+          db.add_shop_keys(1, 69, 10, ["A1", "A2"], unit_cost=2.0, recipe=R) == 0
+          and db.count_undelivered_keys(1) == 0 and db.held_by_position(1) == {69: 2})
+    check("db: пришли 4 ключа 68 -> собраны 2 строки",
+          db.add_shop_keys(1, 68, 11, ["B1", "B2", "B3", "B4"], unit_cost=0.5, recipe=R) == 2)
+    rows = db.get_undelivered_keys(1)
+    check("db: порядок ключей в строке — по составу (69, затем 68, 68)",
+          [r["code"] for r in rows] == ["A1 + B1 + B2", "A2 + B3 + B4"])
+    check("db: закупка строки = 2.0 + 0.5 + 0.5", all(abs(r["unit_cost"] - 3.0) < 1e-9 for r in rows))
+    check("db: отложенных не осталось", db.held_by_position(1) == {})
+    check("db: обе покупки оставили след (сверка не доберёт их повторно)",
+          db.count_purchase_keys(10) == 2 and db.count_purchase_keys(11) >= 1)
+    check("db: некратный приход -> лишние ключи отложены (68: 3 шт. = 1 строка + 1)",
+          db.add_shop_keys(2, 69, 12, ["A1", "A2"], unit_cost=2.0, recipe=R) == 0
+          and db.add_shop_keys(2, 68, 13, ["B1", "B2", "B3"], unit_cost=0.5, recipe=R) == 1
+          and db.held_by_position(2) == {69: 1, 68: 1})
+    check("db: недостающий ключ пришёл позже -> вторая строка из отложенных + нового",
+          db.add_shop_keys(2, 68, 14, ["B4"], unit_cost=0.7, recipe=R) == 1
+          and db.get_undelivered_keys(2)[-1]["code"] == "A2 + B3 + B4"
+          and abs(db.get_undelivered_keys(2)[-1]["unit_cost"] - 3.2) < 1e-9)
+    check("db: неизвестная закупка одного ключа -> закупка строки неизвестна",
+          db.add_shop_keys(3, 69, 15, ["A"], recipe=R) == 0
+          and db.add_shop_keys(3, 68, 16, ["B", "C"], unit_cost=0.5, recipe=R) == 1
+          and db.get_undelivered_keys(3)[0]["unit_cost"] is None)
+    check("db: ключ позиции не из состава откладывается, в строку не попадает",
+          db.add_shop_keys(4, 77, 17, ["Z"], unit_cost=1.0, recipe=R) == 0
+          and db.held_by_position(4) == {77: 1} and db.count_undelivered_keys(4) == 0)
+    db.add_shop_keys(5, 69, 18, ["A"], unit_cost=2.0, recipe=R)
+    check("db: состав сменили на обычный лот 69 -> отложенный ключ 69 выходит строкой",
+          db.assemble_shop_lines(5, [(69, 1)]) == 1 and db.get_undelivered_keys(5)[0]["code"] == "A")
+    check("db: обычный лот — поведение прежнее",
+          db.add_shop_keys(6, 67, 19, ["P", "Q"], unit_cost=0.3) == 2
+          and db.add_shop_keys(6, 67, 20, ["S"], unit_cost=0.3, recipe=[(67, 1)]) == 1
+          and [r["code"] for r in db.get_undelivered_keys(6)] == ["P", "Q", "S"])
+
+    def setup(name, lot, shop, min_stock=2, buy=3, recipe="69x1+68x2", dump=True, secrets=""):
+        db = fresh_db(name)
+        db.set_shop_restock(lot, position_id=69, recipe=recipe, restock_enabled=1,
+                            min_stock=min_stock, buy_restock=buy)
+        if dump:
+            db.add_dumping_lot(lot)
+        acc = _FakeAccount({lot: secrets})
+        tg = TG()
+        return db, acc, tg, _FakeV(db, shop, account=acc, telegram=tg)
+
+    def qty_by_pos(shop):
+        out = {}
+        for h in shop.history:
+            out[h["position"]["id"]] = out.get(h["position"]["id"], 0) + h["quantity"]
+        return out
+
+    # ---- 1) штатно: порог 2, докупка 3 продажи -> 3 ключа позиции 69 и 6 ключей позиции 68
+    L = 900
+    shop = _FakeShop({69: 2.0, 68: 0.5}, balance="100")
+    db, acc, tg, v = setup("vtx_test_combo1.db", L, shop)
+    check("combo: лот пополнен", shop_sync.restock_lots(v) == 1)
+    lines = _lines(acc.secrets[L])
+    check("combo: две покупки — 69 × 3 и 68 × 6", shop.charges == 2 and qty_by_pos(shop) == {69: 3, 68: 6})
+    check("combo: 3 строки, в каждой ключ 69 + два ключа 68 (в порядке состава)",
+          len(lines) == 3 and all([_pos_of(k) for k in _parts(x)] == [69, 68, 68] for x in lines))
+    bought_codes = sorted(c for h in shop.history for c in h["products"])
+    check("combo: все 9 купленных ключей в лоте, без потерь и повторов",
+          sorted(k for x in lines for k in _parts(x)) == bought_codes)
+    check("combo: закупка строки = 2.0 + 2 × 0.5 = 3.0", db.get_stock_costs(L, lines) == (3.0, True))
+    check("combo: в демпер (product_price) записана стоимость трёх ключей",
+          float(db.get_dumping_lot(L)["product_price"]) == 3.0)
+    check("combo: уведомление — комплекты, состав и сумма 3 × 3 = 9",
+          any("комплект" in t and "69×1 + 68×2" in t and "3 × 3 = <b>9</b>" in t for _, t in tg.sent))
+    check("combo: буфер пуст, отложенных нет", db.count_undelivered_keys(L) == 0 and db.held_by_position(L) == {})
+    check("combo: строк хватает -> новых покупок нет", shop_sync.restock_lots(v) == 0 and shop.charges == 2)
+    acc.secrets[L] = lines[0]                          # продано 2 строки, осталась 1 < порога 2
+    check("combo: остаток ниже порога (в строках) -> докуплено ещё на 3 продажи",
+          shop_sync.restock_lots(v) == 1 and qty_by_pos(shop) == {69: 6, 68: 12}
+          and len(_lines(acc.secrets[L])) == 4)
+
+    # ---- 2) подорожала одна позиция состава: себестоимость = самая дорогая строка в лоте
+    shop.prices[68] = 1.0
+    acc.secrets[L] = _lines(acc.secrets[L])[0]
+    shop_sync.restock_lots(v)
+    check("combo: позиция 68 подорожала -> себестоимость лота 2.0 + 2 × 1.0 = 4.0",
+          float(db.get_dumping_lot(L)["product_price"]) == 4.0)
+
+    # ---- 3) баланс проверяется на ВЕСЬ состав до первой покупки (3×2.0 + 6×0.5 = 9 > 8)
+    L = 901
+    shop = _FakeShop({69: 2.0, 68: 0.5}, balance="8")
+    db, acc, tg, v = setup("vtx_test_combo3.db", L, shop)
+    check("combo: денег на весь состав нет -> ни одной покупки, алерт про баланс",
+          shop_sync.restock_lots(v) == 0 and shop.purchase_calls == 0
+          and any("баланс" in t.lower() for _, t in tg.sent))
+
+    # ---- 4) сток: ограничивает самая дефицитная позиция (68: 5 шт. -> 2 продажи)
+    L = 902
+    shop = _FakeShop({69: 2.0, 68: 0.5})
+    shop.stock = {69: 100, 68: 5}
+    db, acc, tg, v = setup("vtx_test_combo4.db", L, shop)
+    check("combo: сток 68 = 5 -> куплено на 2 продажи (69 × 2, 68 × 4)",
+          shop_sync.restock_lots(v) == 1 and qty_by_pos(shop) == {69: 2, 68: 4}
+          and len(_lines(acc.secrets[L])) == 2)
+    shop = _FakeShop({69: 2.0, 68: 0.5})
+    shop.stock = {69: 100, 68: 1}
+    db, acc, tg, v = setup("vtx_test_combo4b.db", L, shop)
+    check("combo: позиции 68 нет даже на одну продажу -> НИЧЕГО не куплено (и 69 тоже), FunPay не трогаем",
+          shop_sync.restock_lots(v) == 0 and shop.purchase_calls == 0 and acc.fetch_calls == 0)
+    check("combo: в дайджесте «нет стока» — именно дефицитная позиция 68",
+          any("Нет стока" in t and "позиция 68" in t for _, t in tg.sent))
+
+    # ---- 5) вторая позиция не купилась (отказ магазина): первая уже оплачена -> отложена, в лот
+    #         неполная строка не пишется; позже докупается ТОЛЬКО недостающее
+    L = 903
+    shop = _FailPosShop({69: 2.0, 68: 0.5})
+    shop.fail_pos = (68,)
+    db, acc, tg, v = setup("vtx_test_combo5.db", L, shop)
+    check("сбой 2-й позиции: лот не пополнен, в secrets пусто", shop_sync.restock_lots(v) == 0 and acc.secrets[L] == "")
+    check("сбой 2-й позиции: 3 ключа позиции 69 оплачены и отложены",
+          qty_by_pos(shop) == {69: 3} and db.held_by_position(L) == {69: 3} and db.count_undelivered_keys(L) == 0)
+    check("сбой 2-й позиции: владелец получил алерт", any("позиции 68" in t for _, t in tg.sent))
+    shop_sync.restock_lots(v)
+    check("сбой 2-й позиции: повторный проход позицию 69 заново НЕ покупает", qty_by_pos(shop) == {69: 3})
+    shop.fail_pos = ()
+    check("сбой 2-й позиции: магазин ожил -> докуплены только 6 ключей 68, лот собран",
+          shop_sync.restock_lots(v) == 1 and qty_by_pos(shop) == {69: 3, 68: 6}
+          and len(_lines(acc.secrets[L])) == 3 and db.held_by_position(L) == {})
+    check("сбой 2-й позиции: строки полные и в порядке состава",
+          all([_pos_of(k) for k in _parts(x)] == [69, 68, 68] for x in _lines(acc.secrets[L])))
+
+    # ---- 6) магазин выдал на 1 ключ меньше: неполная строка не пишется, ключи ждут, потом докуп
+    L = 904
+    shop = _ShortShop({69: 2.0, 68: 0.5})
+    shop.short_pos = 68
+    db, acc, tg, v = setup("vtx_test_combo6.db", L, shop, min_stock=2, buy=2)
+    shop_sync.restock_lots(v)                          # 69 × 2 пришло 2; 68 × 4 пришло 3
+    check("недовыдача: собрана 1 полная строка, 1 ключ 69 и 1 ключ 68 отложены",
+          len(_lines(acc.secrets[L])) == 1 and db.held_by_position(L) == {69: 1, 68: 1})
+    shop_sync.restock_lots(v)                          # 1 строка < порога 2 -> на 2 продажи минус отложенные
+    lines = _lines(acc.secrets[L])
+    check("недовыдача: докуп учитывает отложенные (69: 2−1 = 1, 68: 4−1 = 3)",
+          [(h["position"]["id"], h["quantity"]) for h in shop.history[2:]] == [(69, 1), (68, 3)])
+    all_keys = [k for x in lines for k in _parts(x)]
+    check("недовыдача: 3 полные строки, ни один ключ не потерян и не задвоен",
+          len(lines) == 3 and all([_pos_of(k) for k in _parts(x)] == [69, 68, 68] for x in lines)
+          and len(set(all_keys)) == 9 and db.held_by_position(L) == {})
+
+    # ---- 7) одна позиция «под заказ»: вторая покупается сразу и ждёт; строка собирается, когда
+    #         заказ выдал коды; до этого лот заблокирован от повторных покупок
+    L = 905
+    shop = _FakeShop({69: 2.0, 68: 0.5}, on_demand=[69], order_polls=1)
+    db, acc, tg, v = setup("vtx_test_combo7.db", L, shop, min_stock=1, buy=1)
+    shop_sync.restock_lots(v)
+    check("под заказ: куплены обе позиции, лот пока пуст, ключи 68 отложены, заказ 69 ждёт",
+          qty_by_pos(shop) == {69: 1, 68: 2} and acc.secrets[L] == ""
+          and db.held_by_position(L) == {68: 2} and len(db.get_awaiting_intents()) == 1)
+    shop_sync.restock_lots(v)
+    check("под заказ: пока заказ в обработке — повторных покупок нет", shop.charges == 2)
+    shop_sync.poll_awaiting_orders(v, now=time.time() + 3600)
+    lines = _lines(acc.secrets[L])
+    check("под заказ: код пришёл -> строка собрана и записана в лот, закупка 3.0",
+          len(lines) == 1 and [_pos_of(k) for k in _parts(lines[0])] == [69, 68, 68]
+          and db.get_stock_costs(L, lines) == (3.0, True) and db.held_by_position(L) == {}
+          and len(db.get_awaiting_intents()) == 0)
+
+    # ---- 8) заказ «под заказ» провалился: деньги вернулись, отложенные ключи 68 НЕ докупаются заново
+    L = 906
+    shop = _FakeShop({69: 2.0, 68: 0.5}, on_demand=[69], order_polls=1, order_outcome="failed")
+    db, acc, tg, v = setup("vtx_test_combo8.db", L, shop, min_stock=1, buy=1)
+    shop_sync.restock_lots(v)
+    shop_sync.poll_awaiting_orders(v, now=time.time() + 3600)
+    check("отказ поставщика: интент закрыт, лот пуст, ключи 68 по-прежнему отложены",
+          len(db.get_awaiting_intents()) == 0 and acc.secrets[L] == "" and db.held_by_position(L) == {68: 2})
+    shop.order_outcome = "completed"
+    shop_sync.restock_lots(v)
+    check("отказ поставщика: следующий проход заказывает только позицию 69",
+          [(h["position"]["id"], h["quantity"]) for h in shop.history] == [(69, 1), (68, 2), (69, 1)])
+    shop_sync.poll_awaiting_orders(v, now=time.time() + 7200)
+    check("отказ поставщика: после выдачи строка собрана", len(_lines(acc.secrets[L])) == 1)
+
+    # ---- 9) потерянный ответ на покупку 1-й позиции: вторую не покупаем, сверка добирает, без дублей
+    L = 907
+    shop = _FakeShop({69: 2.0, 68: 0.5}, purchase_network_fail="committed")
+    db, acc, tg, v = setup("vtx_test_combo9.db", L, shop, min_stock=1, buy=1)
+    shop_sync.restock_lots(v)
+    check("сетевой сбой: покупка 69 прошла, ответ потерян -> позицию 68 не покупаем, лот пуст",
+          qty_by_pos(shop) == {69: 1} and acc.secrets[L] == "" and db.count_open_purchase_intents(L) == 1)
+    shop.purchase_network_fail = None
+    shop_sync.restock_lots(v)                          # сверка находит покупку 69, докупает 68
+    check("сетевой сбой: сверка добрала ключ 69, докуплена только 68, строка собрана, двойной покупки нет",
+          qty_by_pos(shop) == {69: 1, 68: 2} and len(_lines(acc.secrets[L])) == 1
+          and [_pos_of(k) for k in _parts(_lines(acc.secrets[L])[0])] == [69, 68, 68])
+
+    # ---- 10) лот БЕЗ рестока, но с составом: себестоимость = сумма цен магазина по составу
+    db = fresh_db("vtx_test_combo10.db")
+    db.set_shop_restock(910, position_id=69, recipe="69x1+68x2")
+    db.add_dumping_lot(910)
+    db.set_dumping_field(910, "enabled", "1")
+    shop = _FakeShop({69: 2.0, 68: 0.75})
+    v = _FakeV(db, shop)
+    check("синк цены: product_price = 2.0 + 2 × 0.75 = 3.5",
+          shop_sync.sync_prices(v) == 1 and float(db.get_dumping_lot(910)["product_price"]) == 3.5)
+    shop.prices[68] = 0
+    check("синк цены: битая цена одной позиции -> себестоимость не тронута",
+          shop_sync.sync_prices(v) == 0 and float(db.get_dumping_lot(910)["product_price"]) == 3.5)
+
+    # ---- 11) одна позиция × 2 («68x2») — частный случай того же механизма
+    L = 911
+    shop = _FakeShop({68: 0.5})
+    db, acc, tg, v = setup("vtx_test_combo11.db", L, shop, recipe="68x2")
+    db.set_shop_restock(L, position_id=68)
+    shop_sync.restock_lots(v)
+    check("68x2: одна покупка на 6 ключей, 3 строки по 2 ключа",
+          qty_by_pos(shop) == {68: 6} and [len(_parts(x)) for x in _lines(acc.secrets[L])] == [2, 2, 2])
+
+    # ---- 12) битый состав в БД -> не покупаем вообще (алерт), а не продаём не тот товар
+    L = 912
+    shop = _FakeShop({69: 2.0, 68: 0.5})
+    db, acc, tg, v = setup("vtx_test_combo12.db", L, shop, recipe="мусор")
+    check("битый состав: покупок нет, алерт владельцу",
+          shop_sync.restock_lots(v) == 0 and shop.purchase_calls == 0 and any("состав" in t for _, t in tg.sent))
+
+    # ---- 13) обычный лот рядом не затронут
+    L = 913
+    shop = _FakeShop({67: 0.5})
+    db = fresh_db("vtx_test_combo13.db")
+    db.set_shop_restock(L, position_id=67, restock_enabled=1, min_stock=2, buy_restock=3)
+    acc = _FakeAccount({L: ""})
+    v = _FakeV(db, shop, account=acc, telegram=TG())
+    shop_sync.restock_lots(v)
+    check("обычный лот: 3 ключа, по одному в строке",
+          qty_by_pos(shop) == {67: 3} and [len(_parts(x)) for x in _lines(acc.secrets[L])] == [1, 1, 1])
+
+
 if __name__ == "__main__":
     test_client()
     test_db()
@@ -1194,5 +1509,6 @@ if __name__ == "__main__":
     test_price_floor()
     test_panel()
     test_restock()
+    test_combo()
     print("\n" + ("ВСЕ ТЕСТЫ ПРОЙДЕНЫ ✅" if not FAILS else f"ПРОВАЛЫ ({len(FAILS)}): {FAILS}"))
     sys.exit(1 if FAILS else 0)
