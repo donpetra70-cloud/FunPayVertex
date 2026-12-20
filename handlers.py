@@ -901,6 +901,23 @@ def start_shop_sync_handler(v: Vertex, *args):
     start_shop_sync(v)
 
 
+def ai_shadow_new_message_handler(v: Vertex, e: NewMessageEvent, *args):
+    """Теневой ИИ-ответчик: черновик ответа покупателю уходит владельцу в отдельного Telegram-бота.
+    В FunPay ничего не отправляет."""
+    from Utils import ai_shadow
+    ai_shadow.on_new_message(v, e)
+
+
+def ai_shadow_new_order_handler(v: Vertex, e: NewOrderEvent, *args):
+    from Utils import ai_shadow
+    ai_shadow.on_new_order(v, e)
+
+
+def start_ai_shadow_handler(v: Vertex, *args):
+    from Utils import ai_shadow
+    ai_shadow.start(v)
+
+
 def lot_cache_new_order_handler(v: Vertex, e: NewOrderEvent, *args):
     """Продажа меняет лот (уходит ключ, лот может выключиться) -> сбрасываем его общий снимок,
     чтобы ресток и демпер перечитали лот с FunPay. Лот не определён -> сбрасываем все снимки."""
@@ -970,13 +987,14 @@ BIND_TO_NEW_MESSAGE = [log_msg_handler,
                        send_command_notification_handler,
                        test_auto_delivery_handler,
                        utils.message_hook,
-                       operator_new_message_handler]
+                       operator_new_message_handler,
+                       ai_shadow_new_message_handler]
 
 BIND_TO_POST_LOTS_RAISE = [send_categories_raised_notification_handler]
 
 BIND_TO_ORDERS_LIST_CHANGED = [update_current_lots_handler]
 
-BIND_TO_NEW_ORDER = [lot_cache_new_order_handler, log_new_order_handler, setup_event_attributes_handler,
+BIND_TO_NEW_ORDER = [lot_cache_new_order_handler, ai_shadow_new_order_handler, log_new_order_handler, setup_event_attributes_handler,
                      send_new_order_notification_handler, deliver_product_handler,
                      update_lots_state_handler, check_products_amount_handler, write_order_to_sheet,
                      operator_new_order_handler]
@@ -986,5 +1004,5 @@ BIND_TO_ORDER_STATUS_CHANGED = [send_thank_u_message_handler, send_order_confirm
 
 BIND_TO_POST_DELIVERY = [send_delivery_notification_handler]
 
-BIND_TO_POST_START = [start_lot_cache_handler, send_bot_started_notification_handler, init_sheet, start_order_tracking, start_health_monitor, start_shop_sync_handler,
+BIND_TO_POST_START = [start_lot_cache_handler, start_ai_shadow_handler, send_bot_started_notification_handler, init_sheet, start_order_tracking, start_health_monitor, start_shop_sync_handler,
                       start_operator_orders_handler]
