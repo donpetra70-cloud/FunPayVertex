@@ -10,6 +10,7 @@ import FunPayAPI.types
 from datetime import datetime, timedelta, timezone
 import Utils.exceptions
 import itertools
+import time
 import psutil
 import json
 import sys
@@ -636,6 +637,9 @@ def get_paid_orders(spreadsheet: Spreadsheet) -> list[str]:
         return []
 
 
+PAID_CHECK_PAUSE = 2   # сек между заказами при сверке оплаченных
+
+
 def check_paid_orders(v: Vertex) -> None:
     """
     Проверяет оплаченные заказы в таблице и закрывает их в FunPay.
@@ -648,7 +652,9 @@ def check_paid_orders(v: Vertex) -> None:
         return
 
     paid_orders = get_paid_orders(spreadsheet)
-    for order_id in paid_orders:
+    for n, order_id in enumerate(paid_orders):
+        if n:
+            time.sleep(PAID_CHECK_PAUSE)   # фоновая сверка: не забирать лимит запросов FunPay у чатов
         try:
             order = v.account.get_order(order_id)
             if order.status != OrderStatuses.PAID:

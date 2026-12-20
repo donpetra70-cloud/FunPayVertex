@@ -859,7 +859,8 @@ def init_sheet(v: Vertex, *args):
             trigger='cron',
             hour=0,
             minute=0,
-            next_run_time=datetime.now() + timedelta(seconds=30),
+            # через 5 минут: после автоподнятия лотов на старте, но до запуска демпера (10 минут)
+            next_run_time=datetime.now() + timedelta(minutes=5),
             args=[v],
         )
         scheduler.start()

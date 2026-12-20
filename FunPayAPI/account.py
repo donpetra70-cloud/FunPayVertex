@@ -75,6 +75,34 @@ class _RequestStats:
 _STATS = _RequestStats()
 
 
+class _RequestGate:
+    """Общий для всех потоков процесса темп запросов к FunPay. Потоки (опрос чатов, ресток, поднятие
+    лотов, сверка заказов) ходят независимо и в сумме упираются в лимит. Гейт:
+      * разносит запросы минимум на MIN_GAP секунд;
+      * после ответа 429 ставит на паузу ВСЕ потоки на время ожидания, а не только получивший 429 —
+        иначе остальные продолжают слать запросы и продлевают блокировку."""
+    MIN_GAP = 0.3
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.next_ok = 0.0
+
+    def wait(self) -> None:
+        with self.lock:
+            now = time.time()
+            slot = max(now, self.next_ok)
+            self.next_ok = slot + self.MIN_GAP
+        if slot > now:
+            time.sleep(slot - now)
+
+    def cooldown(self, seconds: float) -> None:
+        with self.lock:
+            self.next_ok = max(self.next_ok, time.time() + seconds)
+
+
+_GATE = _RequestGate()
+
+
 class Account:
     """
     Класс для управления аккаунтом FunPay.
@@ -202,6 +230,7 @@ class Account:
         attempt_429 = 0
         source = _STATS.source(request_method, link)
         while True:
+            _GATE.wait()
             response = self.session.request(
                 method=request_method,
                 url=link,
@@ -224,7 +253,7 @@ class Account:
                 wait = self.__retry_after_seconds(response, attempt_429)
                 logger.warning("FunPay 429 (лимит запросов): жду %d сек (попытка %d/%d) — %s.",
                                wait, attempt_429, max_429_retries, source)
-                time.sleep(wait)
+                _GATE.cooldown(wait)   # пауза для всех потоков; свой повтор пойдёт через гейт
                 continue
             break
 
